@@ -1,0 +1,188 @@
+/// Glyph atlas: hash lookup plus an intrusive LRU list, so finding, adding and evicting are O(1).
+/// Slots shown on screen are reference counted and never evicted.
+namespace arteriole
+
+pub const COLOR_GLYPH: u32 = 0x10000
+const NONE: u32 = 0xFFFF_FFFF
+const CHUNK_SLOTS: u64 = 256
+pub const FONT_BATCH: u64 = 64
+const MAX_SLOTS: u64 = 65536
+const CLUSTER: u64 = 1 << 63
+const SHAPED: u64 = 1 << 62
+const EMOJI_STYLE: u32 = 0xFE0F
+
+@derive(Copy)
+struct Slot { key: u64, refs: u32, newer: u32, older: u32, color: bool }
+
+pub struct Glyphs {
+    slots: Vec<Slot>
+    index: Map<u64, u32>
+    newest: u32
+    oldest: u32
+    pub size: CellSize
+    em: f32
+    pub atlas: Vec<u32>
+    /// Slots drawn since the last frame; 0 stands for all of them.
+    pub changed: Vec<u32>
+    raster: Raster
+    scratch: text.font.Scratch
+    tile: Vec<u32>
+    pub shapers: Vec<Shaper>
+    drawn: u64
+}
+
+pub fn Glyphs.new() -> Glyphs {
+    Glyphs {
+        slots: [], index: Map.new(), newest: NONE, oldest: NONE,
+        size: CellSize { w: 1, h: 1, baseline: 0.0, underline_y: 0, strike_y: 0, thick: 1 },
+        em: 0.0, atlas: [], changed: [], raster: Raster.new(), scratch: text.font.Scratch.new(), tile: [], shapers: [], drawn: 0,
+    }
+}
+
+pub fn Glyphs.resize(mut g: Glyphs, fonts: [text.font.Face], em: f32) {
+    g.em = em
+    g.size = CellSize.measure(fonts[0], em)
+    if g.shapers.len() == 0 { for i in 0..std.num.min(fonts.len(), 4) { g.shapers.push(Shaper.new(fonts[i])) } }
+    g.slots = [Slot { key: 0, refs: 1, newer: NONE, older: NONE, color: false }]
+    g.index = Map.new()
+    g.newest = NONE
+    g.oldest = NONE
+    g.changed = [0]
+    g.atlas = Vec.filled(CHUNK_SLOTS * g.size.w * g.size.h, 0)
+}
+
+fn Glyphs.unlink(mut g: Glyphs, at: u32) {
+    let s = g.slots[at.to_u64()]
+    if s.newer == NONE { g.newest = s.older } else { g.slots[s.newer.to_u64()].older = s.older }
+    if s.older == NONE { g.oldest = s.newer } else { g.slots[s.older.to_u64()].newer = s.newer }
+}
+
+pub fn Glyphs.release(mut g: Glyphs, glyph: u32) {
+    let at = glyph & 0xFFFF
+    if at == 0 { return }
+    g.slots[at.to_u64()].refs -= 1
+    if g.slots[at.to_u64()].refs > 0 { return }
+    g.slots[at.to_u64()].newer = NONE
+    g.slots[at.to_u64()].older = g.newest
+    if g.newest == NONE { g.oldest = at } else { g.slots[g.newest.to_u64()].newer = at }
+    g.newest = at
+}
+
+/// Reuses the least recently shown slot; grows only when every slot is on screen.
+fn Glyphs.vacant(mut g: Glyphs) -> u32 {
+    let words = g.size.w * g.size.h
+    if (g.slots.len() + 1) * words > g.atlas.len() {
+        if g.oldest != NONE {
+            let at = g.oldest
+            g.unlink(at)
+            let _ = g.index.remove(g.slots[at.to_u64()].key)
+            return at
+        }
+        if g.slots.len() == MAX_SLOTS { return 0 }
+        let blank: Vec<u32> = Vec.filled(CHUNK_SLOTS * words, 0)
+        g.atlas.append_copy(blank)
+    }
+    g.slots.push(Slot { key: 0, refs: 0, newer: NONE, older: NONE, color: false })
+    (g.slots.len() - 1).to_u32()
+}
+
+/// Returns the slot for a cell-sized part of a character, drawing it on first use.
+/// `style` is bold | italic << 1 and `half` picks the right side of a wide character.
+pub fn Glyphs.acquire(mut g: Glyphs, fonts: [text.font.Face], cps: [u32], style: u64, cells: u64, half: u64) -> u32 {
+    let key: u64 = cps[0].to_u64() | (style << 21) | (half << 23) | (cells << 24)
+    if cps.len() > 1 {
+        let hash: u64 = 0xcbf2_9ce4_8422_2325
+        for cp in cps { hash = (hash ^ cp.to_u64()).wrapping_mul(0x100_0000_01b3) }
+        key = (hash.wrapping_mul(8) | style | (half << 2)) | CLUSTER
+    }
+    if g.find(key) is .Some(glyph) { return glyph }
+    let color = g.draw(fonts, cps, style, cells)
+    g.keep(key, color, cells, half)
+}
+
+/// The same for a glyph chosen by shaping, spread over `cells` cells.
+pub fn Glyphs.acquire_shaped(mut g: Glyphs, fonts: [text.font.Face], glyph: u64, style: u64, cells: u64, part: u64) -> u32 {
+    let key = SHAPED | glyph | (style << 21) | (part << 24) | (cells << 32)
+    if g.find(key) is .Some(found) { return found }
+    g.raster.begin(g.size, cells, config.SUBPIXEL)
+    let id = text.font.GlyphId.from_u16(glyph.to_u16())
+    g.raster.add(fonts[style], id, g.em, g.size, cells, false, mut g.scratch) catch { text.font.Error { .. } => return 0 }
+    g.raster.finish(config.SUBPIXEL, mut g.tile)
+    g.keep(key, false, cells, part)
+}
+
+/// Drops the font pages read so far once `least` glyphs came from them.
+pub fn Glyphs.forget_fonts(mut g: Glyphs, maps: [[u8]], least: u64) needs { Sys } {
+    if g.drawn < least { return }
+    g.drawn = 0
+    for map in maps { let _ = Sys.forget(map, map.len(), MADV_DONTNEED) }
+}
+
+fn Glyphs.find(mut g: Glyphs, key: u64) -> Option<u32> {
+    let .Some(at) = g.index.lookup(key) else { return .None }
+    if g.slots[at.to_u64()].refs == 0 { g.unlink(at) }
+    g.slots[at.to_u64()].refs += 1
+    .Some(if g.slots[at.to_u64()].color { at | COLOR_GLYPH } else { at })
+}
+
+/// Stores one cell of `g.tile`, which is `cells` cells wide.
+fn Glyphs.keep(mut g: Glyphs, key: u64, color: bool, cells: u64, part: u64) -> u32 {
+    g.drawn += 1
+    let at = g.vacant()
+    if at == 0 { return 0 }
+    let size = g.size
+    let base = at.to_u64() * size.w * size.h
+    for y in 0..size.h {
+        for x in 0..size.w { g.atlas[base + y * size.w + x] = g.tile[y * size.w * cells + part * size.w + x] }
+    }
+    g.slots[at.to_u64()] = Slot { key, refs: 1, newer: NONE, older: NONE, color }
+    g.index.insert(key, at)
+    g.changed.push(at)
+    if color { at | COLOR_GLYPH } else { at }
+}
+
+fn is_icon(cp: u32) -> bool { (cp >= 0xE000 && cp <= 0xF8FF) || cp >= 0xF0000 }
+
+fn Glyphs.draw_emoji(mut g: Glyphs, fonts: [text.font.Face], cps: [u32], cells: u64) -> bool {
+    for font in fonts {
+        if font.outline_format() is .TrueType | .Cff { continue }
+        if cluster_glyph(font, cps) is .Some(glyph) {
+            if emoji_tile(font, glyph, g.size.w * cells, g.size.h, mut g.tile) { return true }
+        }
+    }
+    false
+}
+
+/// Fills `g.tile`; returns whether it holds premultiplied colour instead of coverage.
+fn Glyphs.draw(mut g: Glyphs, fonts: [text.font.Face], cps: [u32], style: u64, cells: u64) -> bool {
+    let size = g.size
+    if cps.len() == 1 && (box_tile(cps[0], size, mut g.tile) || mosaic_tile(cps[0], size, mut g.tile)) { return false }
+    if cps.len() > 1 && cps[1] == EMOJI_STYLE && g.draw_emoji(fonts, cps, cells) { return true }
+    for step in 0..fonts.len() + 1 {
+        let i = if step == 0 { style } else { step - 1 }
+        let .Some(glyph) = fonts[i].glyph_id(cps[0]) else { continue }
+        if fonts[i].outline_format() is .TrueType | .Cff {
+            let confine = i >= 4 || is_icon(cps[0])
+            g.raster.begin(size, cells, config.SUBPIXEL)
+            let drawn = try {
+                g.raster.add(fonts[i], glyph, g.em, size, cells, confine, mut g.scratch)?
+                for mark in cps[1..cps.len()] {
+                    if fonts[i].glyph_id(mark) is .Some(over) {
+                        g.raster.add(fonts[i], over, g.em, size, cells, false, mut g.scratch)?
+                    }
+                }
+                true
+            } catch { text.font.Error { .. } => false }
+            if drawn {
+                g.raster.finish(config.SUBPIXEL, mut g.tile)
+                return false
+            }
+        } else if g.draw_emoji(fonts[i..i + 1], cps, cells) {
+            return true
+        }
+    }
+    g.tile = Vec.filled(size.w * cells * size.h, 0)
+    let missing = Vec.filled<u32>(1, 0xFFFD)
+    if cps[0] != 0xFFFD { return g.draw(fonts, missing, 0, cells) }
+    false
+}

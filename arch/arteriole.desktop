@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=arteriole
+GenericName=Terminal
+Comment=Small, fast terminal for Wayland
+Exec=arteriole
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;prompt;command;
+StartupWMClass=arteriole
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title=
+X-TerminalArgAppId=--class=
+X-TerminalArgDir=--working-directory=

@@ -1,0 +1,772 @@
+namespace arteriole
+
+const READ_SIZE: u64 = 4096
+/// Less than this in one read means the terminal was drained.
+const FULL_READ: u64 = 4000
+/// Waiting this long after a short read lets the kernel gather the output: a flood takes 30 times
+/// fewer reads, and ends as soon.
+const NAP_US: u32 = 40
+const FLOOD_GAP_NS: u64 = 200_000
+/// Output faster than this per frame is unreadable, so it is shown at 30 frames per second.
+const FLOOD_BYTES: u64 = 1_048_576
+const FLOOD_FRAME_NS: u64 = 33_000_000
+const PR_SET_TIMERSLACK: i32 = 29
+const READ_BUDGET: u64 = 1_048_576
+const STYLES: [(str, str); 4] = [
+    (config.FONT, "monospace"), (config.FONT_BOLD, "monospace:bold"), (config.FONT_ITALIC, "monospace:italic"),
+    (config.FONT_BOLD_ITALIC, "monospace:bold:italic"),
+]
+const SIGCHLD: i32 = 17
+const SIG_IGN: u64 = 1
+const IDLE_NS: u64 = 1_000_000_000
+const COMPRESS_PAGES: u64 = 4
+const SYNC_LIMIT_NS: u64 = 150_000_000
+/// A program that asks without reading the answers loses the rest.
+const REPLY_LIMIT: u64 = 1 << 20
+/// What starts a clipboard text, the longest one `vt` takes and the longest one taken here.
+const COPY: [u8] = b"\x1b]52;"
+const OSC_LIMIT: u64 = 16384
+const COPY_LIMIT: u64 = 1 << 26
+const NOTICE_GAP_NS: u64 = 1_000_000_000
+const NOTICE_LIMIT: u64 = 4096
+const SCHEMES: [str; 5] = ["https://", "http://", "ftp://", "file://", "mailto:"]
+const USAGE: str = "arteriole [--title=TITLE] [--class=CLASS] [--working-directory=DIR] [-e] [COMMAND...]"
+const MULTI_CLICK_NS: u64 = 300_000_000
+const POLLHUP: i16 = 0x10
+
+struct Options { title: str, class: str, dir: str, argv: Vec<str> }
+
+fn options(args: [str]) -> Options fails { HostError } {
+    let o = Options { title: "", class: "arteriole", dir: "", argv: [] }
+    for i in 0..args.len() {
+        let a = args[i]
+        if a.starts_with("--title=") {
+            o.title = a[8..a.len()].clone()
+        } else if a.starts_with("--class=") {
+            o.class = a[8..a.len()].clone()
+        } else if a.starts_with("--working-directory=") {
+            o.dir = a[20..a.len()].clone()
+        } else if a.starts_with("-") && a != "-e" {
+            fail HostError { what: "unknown option $a\nusage: $USAGE" }
+        } else {
+            o.argv = args[if a == "-e" { i + 1 } else { i }..args.len()].to_vec()
+            break
+        }
+    }
+    o
+}
+
+struct App {
+    term: vt.Terminal
+    glyphs: Glyphs
+    grid: Grid
+    screen: Screen
+    images: Images
+    frame_at: Option<u64>
+    pty: i32
+    tx: std.bytes.Bytes
+    copied: Vec<u8>
+    /// Bytes of replies queued since the shell last read everything.
+    replied: u64
+    title: Option<str>
+    /// `--title` stays, whatever the programs ask for.
+    titled: bool
+    /// What a notification sent in pieces says so far.
+    notice: (str, str)
+    noticed_at: u64
+    sent: u64
+    events: Vec<vt.Event>
+    chunk: Vec<u8>
+    zoom: f32
+    scale: f32
+    overlay: Overlay
+    focused: bool
+    frame_due: bool
+    dirty: bool
+    recolor: bool
+    sync_since: Option<u64>
+    fed: u64
+    read_at: u64
+    drawn_at: u64
+    hold: Option<u64>
+    command_at: u64
+    old_slot: u64
+    idle_at: Option<u64>
+    held: vt.MouseButton
+    clicks: u64
+    clicked_at: u64
+    wheel: f32
+    last_cell: (u64, u64)
+    done: bool
+}
+
+fn map_file(path: str) -> std.ReadMap needs { std.os.Libc } {
+    try { std.os.mmap_ro(path)? } catch { std.os.Errno { .. } => std.ReadMap.empty() }
+}
+
+/// Maps a font file, or the closest one fontconfig knows for `pattern`.
+fn map_font(path: str, pattern: str) -> std.ReadMap needs { std.os.Libc, std.sys.Process } {
+    let map = map_file(path)
+    if map.len() > 0 { return map }
+    map.close() catch { std.os.Errno { .. } => () }
+    let ask = std.sys.command("fc-match")
+    ask.args = ["-f", "%{file}", pattern.clone()]
+    let found = std.sys.Process.run(ask) catch { _ => return std.ReadMap.empty() }
+    map_file(found.stdout)
+}
+
+fn start(maps: [std.ReadMap], move o: Options, move rebuild: Rebuild) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+    let files: Vec<[u8]> = []
+    for m in maps { files.push(m.view_of()) }
+    let fonts: Vec<text.font.Face> = []
+    for i in 0..files.len() {
+        let face: Option<text.font.Face> = try { .Some(text.font.Face.from_bytes(files[i])?) } catch { text.font.Error { .. } => .None }
+        if face is .None && i > 0 && i < STYLES.len() {
+            face = try { .Some(text.font.Face.from_bytes(files[0])?) } catch { text.font.Error { .. } => .None }
+        }
+        match move face {
+            .Some(f) => fonts.push(move f),
+            .None => if i == 0 { fail HostError { what: "cannot read font ${config.FONT}" } },
+        }
+    }
+    run(fonts, files, move o, move rebuild)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, Sys, Tty, Vk } {
+        let args: Vec<str> = std.os.args()
+        let rebuild = Rebuild.find()
+        rebuild.defer_to_own(args)
+        let maps: Vec<std.ReadMap> = []
+        for style in STYLES { maps.push(map_font(style.0, style.1)) }
+        for path in config.FALLBACK { maps.push(map_file(path)) }
+        let code: u8 = try {
+            start(maps, options(args)?, move rebuild)?
+            0
+        } catch {
+            HostError { what } => {
+                std.sys.Stdio.eprintln("arteriole: $what")
+                1
+            }
+        }
+        for m in move maps { m.close() catch { std.os.Errno { .. } => () } }
+        code
+    }
+}
+
+fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Rebuild) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+    if o.dir.len() > 0 { enter(o.dir)? }
+    let w = Window.open(if o.title.len() > 0 { o.title } else { "arteriole" }, o.class)?
+    let glyphs = Glyphs.new()
+    glyphs.resize(fonts, config.FONT_SIZE * w.scale)
+    if w.pixels().0 == 0 {
+        let width = (config.COLS * glyphs.size.w).to_f32() / w.scale + 2.0 * config.PADDING
+        let height = (config.ROWS * glyphs.size.h).to_f32() / w.scale + 2.0 * config.PADDING
+        w.set_logical(width.to_u32(), height.to_u32())
+    }
+    let shell = if config.SHELL.len() > 0 { config.SHELL.clone() } else { std.sys.Env.var("SHELL") ?? "/bin/sh" }
+    let argv = o.argv.clone()
+    if argv.len() == 0 { argv.push(move shell) }
+    let desktop = Desktop.open()
+    let term = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(config.ROWS, config.COLS),
+        scrollback: .Lines(config.SCROLLBACK),
+    })
+    term.feed_str(match config.CURSOR { .Block => "\x1b[2 q", .Underline => "\x1b[4 q", .Bar => "\x1b[6 q" })
+    let a = App {
+        term, glyphs, grid: Grid.new(), screen: Screen.new(), images: Images.new(), frame_at: .None, pty: tty_spawn(argv, config.ROWS, config.COLS)?,
+        tx: std.bytes.Bytes.new(), copied: [], replied: 0, title: .None, titled: o.title.len() > 0, notice: ("", ""), noticed_at: 0, sent: 0, events: [], chunk: Vec.filled(READ_SIZE, 0), zoom: config.FONT_SIZE, scale: w.scale,
+        overlay: Overlay { cursor_row: 0, cursor_col: 0, cursor_shape: 0, sel_first: 0, sel_last: 0, selected: false },
+        focused: true, frame_due: true, dirty: true, recolor: true, sync_since: .None, idle_at: .None, fed: 0, read_at: 0, drawn_at: 0, hold: .None,
+        command_at: 0, old_slot: 0, held: .None, clicks: 0,
+        clicked_at: 0, wheel: 0.0, last_cell: (0, 0), done: false,
+    }
+    a.wear(desktop.dark)
+    a.layout(mut w, fonts, true)?
+    let _ = Sys.prctl(PR_SET_TIMERSLACK, 1)
+    let _ = Sys.signal(SIGCHLD, SIG_IGN)
+    rebuild.watch()
+    while !a.done && !w.closed {
+        let deadline = a.idle_at
+        if a.sync_since is .Some(at) { deadline = .Some(std.num.min(at + SYNC_LIMIT_NS, deadline ?? std.u64.MAX)) }
+        if a.hold is .Some(at) { deadline = .Some(std.num.min(at, deadline ?? std.u64.MAX)) }
+        if a.frame_at is .Some(at) { deadline = .Some(std.num.min(at, deadline ?? std.u64.MAX)) }
+        let interest = if a.tx.len() > 0 { POLLIN | POLLOUT } else { POLLIN }
+        let woke = w.wait(a.pty, interest, [rebuild.fd, desktop.fd], deadline)
+        let ready = woke.0
+        let inputs = std.mem.take(mut w.inputs)
+        for input in move inputs { a.on_input(mut w, fonts, move input)? }
+        if woke.1 { rebuild.on_change() }
+        if woke.2 && desktop.receive() {
+            a.wear(desktop.dark)
+            a.answer(mut w, false)
+            a.flush()
+        }
+        if ready & POLLOUT != 0 { a.flush() }
+        if ready & (POLLIN | POLLHUP) != 0 { a.read(mut w, ready) }
+        a.frame_at = .None
+        if a.frame_due {
+            let ticked = a.images.tick(mut a.term, std.perf.now_ns())
+            a.frame_at = ticked.1
+            a.dirty = a.dirty || ticked.0
+        }
+        a.render(mut w, fonts, maps)?
+        if a.idle_at is .Some(at) { if std.perf.now_ns() >= at { a.rest() } }
+        if a.screen.waiting && !a.frame_due {
+            w.flush()
+            a.screen.upgrade(mut w)
+            a.grid.touch(0, a.grid.rows)
+            a.dirty = true
+        }
+    }
+    let _ = Sys.close(a.pty)
+    if w.error.len() > 0 { fail HostError { what: w.error.clone() } }
+}
+
+/// Puts on the light or the dark theme.
+fn App.wear(mut a: App, dark: bool) needs { Sys } {
+    let theme = if dark { config.DARK } else { config.LIGHT }
+    a.term.set_palette(palette_of(theme))
+    a.term.set_color_scheme(if dark { .Dark } else { .Light })
+    a.grid.selection = theme.selection
+    a.grid.selected_text = theme.selected_text
+    a.recolor = true
+    a.dirty = true
+}
+
+/// Notifications read some HTML.
+fn plain(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;") }
+
+/// Notifies when a long command ends out of sight.
+fn App.on_command(mut a: App, mark: vt.PromptEvent) needs { Sys, Tty, std.Unsafe, std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if mark is .CommandExecuted { a.command_at = now }
+    let .CommandEnd { exit_code } = mark else { return }
+    let seconds = (now - a.command_at) / 1_000_000_000
+    if a.command_at == 0 || config.NOTIFY_AFTER == 0 || a.focused || seconds < config.NOTIFY_AFTER { return }
+    a.command_at = 0
+    let code = exit_code ?? 0
+    let heading = if code == 0 { "Command finished" } else { "Command failed" }
+    a.notify(heading, "${a.term.title()}: $seconds s, exit code $code")
+}
+
+fn App.notify(mut a: App, title: str, body: str) needs { Sys, Tty, std.Unsafe, std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if a.noticed_at != 0 && now - a.noticed_at < NOTICE_GAP_NS { return }
+    a.noticed_at = now
+    let heading = if title.len() > 0 { title } else { a.term.title() }
+    run_aside(["notify-send", "-a", "arteriole", "--", if heading.len() > 0 { heading } else { "arteriole" }, plain(body)])
+}
+
+fn run_aside(argv: [str]) needs { Sys, Tty, std.Unsafe, std.sys.Stdio } {
+    launch(argv, []) catch { HostError { what } => std.sys.Stdio.eprintln("arteriole: $what") }
+}
+
+/// Puts together a notification that comes in pieces (OSC 99).
+fn App.gather_notice(mut a: App, piece: vt.KittyNotification) needs { Sys, Tty, std.Unsafe, std.sys.Stdio } {
+    let text = piece.payload.clone()
+    if piece.encoding_base64 {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(piece.payload), .Standard) catch { std.Malformed { .. } => return }
+        text = std.Vec.into_str_lossy(move bytes)
+    }
+    if a.notice.0.len() + a.notice.1.len() + text.len() <= NOTICE_LIMIT {
+        match piece.payload_type {
+            "title" => a.notice.0.push(text),
+            "body" => a.notice.1.push(text),
+            _ => {},
+        }
+    }
+    if !piece.done { return }
+    let notice = std.mem.replace(mut a.notice, ("", ""))
+    if notice.0.len() + notice.1.len() > 0 { a.notify(notice.0, notice.1) }
+}
+
+/// Opens the history in a pager. The file is already gone when the pager reads it.
+fn App.open_history(a: App) needs { Sys, Tty, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let path = "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"}/arteriole-${std.perf.now_ns()}"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(a.term.format_vt(config.SCROLLBACK))) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("arteriole: cannot write $path")
+            return
+        }
+    }
+    run_aside(["/proc/self/exe", "--title=history", "-e", "sh", "-c", "{ rm \"$$0\"; exec ${config.PAGER}; } <\"$$0\"", path])
+}
+
+/// Fits the grid to the window; `force` also rebuilds the glyph cache.
+fn App.layout(mut a: App, mut w: Window, fonts: [text.font.Face], force: bool) needs { Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+    let rebuilt = force || a.scale != w.scale
+    if rebuilt {
+        a.scale = w.scale
+        a.glyphs.resize(fonts, a.zoom * w.scale)
+        a.grid.rows = 0
+    }
+    w.least = ((2 * a.glyphs.size.w).to_u32(), a.glyphs.size.h.to_u32())
+    let size = w.pixels()
+    let pad = 2 * std.f32.round(config.PADDING * w.scale).to_u64()
+    let cols = std.num.max(size.0.to_u64().saturating_sub(pad) / a.glyphs.size.w, 2)
+    let rows = std.num.max(size.1.to_u64().saturating_sub(pad) / a.glyphs.size.h, 1)
+    a.grid.left = size.0.to_u64().saturating_sub(cols * a.glyphs.size.w) / 2
+    a.grid.top = size.1.to_u64().saturating_sub(rows * a.glyphs.size.h) / 2
+    if cols != a.grid.cols || rows != a.grid.rows {
+        let width = (cols * a.glyphs.size.w).to_u32()
+        let height = (rows * a.glyphs.size.h).to_u32()
+        a.term.resize_with_pixels(vt.GridSize.new(rows, cols), .Some(vt.PixelSize.new(width, height)))
+        tty_resize(a.pty, rows, cols, width, height)
+        if !rebuilt { for c in a.grid.cells { a.glyphs.release(c.glyph) } }
+        a.grid.reset(rows, cols)
+    }
+    a.screen.resize(mut w, a.grid)?
+    a.grid.touch(0, a.grid.rows)
+    a.frame_due = true
+    a.dirty = true
+}
+
+fn App.on_input(mut a: App, mut w: Window, fonts: [text.font.Face], move input: Input) needs { Sys, Tty, std.sys.Stdio, std.sys.Fs, std.sys.Env, Vk, std.Unsafe } fails { HostError } {
+    match input {
+        .Resize => a.layout(mut w, fonts, false)?,
+        .Close => { a.done = true },
+        .Key(press) => a.on_key(mut w, fonts, press)?,
+        .Motion => a.on_motion(w),
+        .Button { code, pressed, mods } => a.on_button(mut w, code, pressed, mods),
+        .Scroll { steps } => a.on_wheel(w, steps),
+        .Focus(on) => {
+            a.focused = on
+            a.dirty = true
+            a.tx.push_bytes(a.term.encode_focus(on).view_of())
+            a.flush()
+        },
+        .Paste(bytes) => {
+            a.tx.push_bytes(a.term.encode_paste(std.Vec.into_str_lossy(move bytes)).view_of())
+            a.flush()
+        },
+        .Unselect => a.select(.None),
+        .Frame => { a.frame_due = true },
+        .Released(id) => a.screen.released(id),
+    }
+}
+
+fn App.flush(mut a: App) needs { Sys } {
+    if a.tx.len() == 0 { return }
+    let n = Sys.write(a.pty, a.tx.view_of()[a.sent..a.tx.len()], a.tx.len() - a.sent)
+    if n <= 0 { return }
+    a.sent += n.to_u64()
+    if a.sent < a.tx.len() { return }
+    a.tx.clear()
+    a.sent = 0
+    a.replied = 0
+}
+
+fn App.on_key(mut a: App, mut w: Window, fonts: [text.font.Face], press: KeyPress) needs { Sys, Tty, std.sys.Stdio, std.sys.Fs, std.sys.Env, Vk, std.Unsafe } fails { HostError } {
+    if !(press.action is .Release) {
+        let taken = true
+        match config.shortcut(press.sym, press.mods.ctrl, press.mods.shift) {
+            .Copy => w.own_selection(false, std.bytes.of_str(a.term.selected_text())),
+            .Paste => w.request_paste(false),
+            .PastePrimary => w.request_paste(true),
+            .PageUp => a.scroll(.PageUp),
+            .PageDown => a.scroll(.PageDown),
+            .Top => a.scroll(.Top),
+            .Bottom => a.scroll(.Bottom),
+            .PreviousPrompt => a.scroll_to(a.term.prev_prompt_row(a.abs_row(0))),
+            .NextPrompt => a.scroll_to(a.term.next_prompt_row(a.abs_row(0))),
+            .OpenHistory => a.open_history(),
+            .FontBigger => a.set_zoom(mut w, fonts, a.zoom + 1.0)?,
+            .FontSmaller => a.set_zoom(mut w, fonts, a.zoom - 1.0)?,
+            .FontReset => a.set_zoom(mut w, fonts, config.FONT_SIZE)?,
+            .Send => { taken = false },
+        }
+        if taken { return }
+    }
+    if press.sym == 0 {
+        a.tx.push_str(press.text)
+    } else {
+        let .Some(key) = key_of(press) else { return }
+        let event = vt.KeyEvent {
+            key, mods: press.mods, action: press.action, text: press.text.clone(),
+            shifted_key: if press.shifted != 0 && press.shifted != press.plain { .Some(press.shifted) } else { .None },
+        }
+        a.tx.push_bytes(a.term.encode_key(event, .Both).view_of())
+    }
+    if a.tx.len() > 0 {
+        if a.term.viewport_offset() > 0 { a.scroll(.Bottom) }
+        if config.HIDE_POINTER_WHILE_TYPING { w.hide_pointer() }
+    }
+    a.flush()
+}
+
+fn App.set_zoom(mut a: App, mut w: Window, fonts: [text.font.Face], size: f32) needs { Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+    a.zoom = std.f32.clamp(size, 4.0, 200.0)
+    a.layout(mut w, fonts, true)?
+}
+
+fn App.scroll(mut a: App, target: vt.ScrollTarget) {
+    a.term.scroll(target)
+    a.dirty = true
+}
+
+fn App.scroll_to(mut a: App, row: Option<u64>) {
+    if row is .Some(to) { a.scroll(.Delta(a.abs_row(0).to_i64() - to.to_i64())) }
+}
+
+fn App.cell_at(a: App, w: Window) -> (u64, u64) {
+    let col = std.num.max(w.pointer_x - a.grid.left.to_f32(), 0.0).to_u64() / a.glyphs.size.w
+    let row = std.num.max(w.pointer_y - a.grid.top.to_f32(), 0.0).to_u64() / a.glyphs.size.h
+    (std.num.min(row, a.grid.rows - 1), std.num.min(col, a.grid.cols - 1))
+}
+
+fn App.abs_row(a: App, row: u64) -> u64 {
+    if a.term.is_alt_screen() { a.term.alt.viewport_abs_row(row) } else { a.term.primary.viewport_abs_row(row) }
+}
+
+fn App.report_mouse(mut a: App, w: Window, button: vt.MouseButton, action: vt.MouseAction, mods: vt.KeyMods) needs { Sys } {
+    let at = a.cell_at(w)
+    let right = (a.grid.cols * a.glyphs.size.w - 1).to_f32()
+    let bottom = (a.grid.rows * a.glyphs.size.h - 1).to_f32()
+    let event = vt.MouseEvent {
+        button, action, mods, col: at.1, row: at.0,
+        px_x: std.f32.clamp(w.pointer_x - a.grid.left.to_f32(), 0.0, right).to_u32(),
+        px_y: std.f32.clamp(w.pointer_y - a.grid.top.to_f32(), 0.0, bottom).to_u32(),
+    }
+    a.tx.push_bytes(a.term.encode_mouse(event).view_of())
+    a.flush()
+}
+
+fn App.on_button(mut a: App, mut w: Window, code: u32, pressed: bool, mods: vt.KeyMods) needs { Sys, Tty, std.sys.Stdio, std.Unsafe } {
+    let button: vt.MouseButton = match code { 0x110 => .Left, 0x111 => .Right, 0x112 => .Middle, _ => return }
+    if !(a.term.modes().mouse_tracking is .None) && !mods.shift {
+        a.held = if pressed { button } else { .None }
+        a.report_mouse(w, button, if pressed { .Press } else { .Release }, mods)
+        return
+    }
+    if button is .Middle {
+        if pressed { w.request_paste(true) }
+        return
+    }
+    if !(button is .Left) { return }
+    if !pressed {
+        a.held = .None
+        if a.term.selection() is .Some(_) {
+            let text = std.bytes.of_str(a.term.selected_text())
+            if config.COPY_ON_SELECT { w.own_selection(false, text.clone()) }
+            w.own_selection(true, move text)
+        }
+        return
+    }
+    let now = std.perf.now_ns()
+    let at = a.cell_at(w)
+    if mods.ctrl {
+        let link = a.link_at(at)
+        for scheme in SCHEMES { if link.starts_with(scheme) { run_aside([config.OPENER, link.clone()]) } }
+        return
+    }
+    a.clicks = if now - a.clicked_at < MULTI_CLICK_NS && at == a.last_cell { a.clicks % 3 + 1 } else { 1 }
+    a.clicked_at = now
+    a.last_cell = at
+    a.held = .Left
+    let point = vt.AbsPoint.new(a.abs_row(at.0), at.1)
+    match a.clicks {
+        1 => a.select(.None),
+        2 => a.select(.Some(vt.Selection { anchor: point, focus: point, kind: .Word })),
+        _ => a.select(.Some(vt.Selection { anchor: point, focus: point, kind: .Line })),
+    }
+}
+
+fn App.on_motion(mut a: App, w: Window) needs { Sys } {
+    let at = a.cell_at(w)
+    if at == a.last_cell { return }
+    let start = a.last_cell
+    a.last_cell = at
+    let tracking = a.term.modes().mouse_tracking
+    if (tracking is .Any) || ((tracking is .Button) && !(a.held is .None)) {
+        a.report_mouse(w, a.held, .Move, w.mods())
+        return
+    }
+    if !(tracking is .None) || !(a.held is .Left) { return }
+    let focus = vt.AbsPoint.new(a.abs_row(at.0), at.1)
+    let sel = a.term.selection() ?? vt.Selection {
+        anchor: vt.AbsPoint.new(a.abs_row(start.0), start.1), focus, kind: .Char,
+    }
+    a.select(.Some(vt.Selection { focus, ..sel }))
+}
+
+fn App.on_wheel(mut a: App, w: Window, steps: f32) needs { Sys } {
+    let tracked = !(a.term.modes().mouse_tracking is .None)
+    a.wheel += if tracked { steps } else { steps * config.WHEEL_LINES }
+    let lines = a.wheel.to_i64()
+    if lines == 0 { return }
+    a.wheel -= lines.to_f32()
+    let count = std.num.min((if lines < 0 { -lines } else { lines }).to_u64(), a.grid.rows)
+    if tracked {
+        for _ in 0..count { a.report_mouse(w, if lines < 0 { .WheelUp } else { .WheelDown }, .Press, w.mods()) }
+    } else if a.term.is_alt_screen() {
+        let key: vt.Key = if lines < 0 { .Up } else { .Down }
+        for _ in 0..count { a.tx.push_bytes(a.term.encode_key(vt.KeyEvent { key }, .None).view_of()) }
+        a.flush()
+    } else {
+        a.scroll(.Delta(-lines))
+    }
+}
+
+fn App.select(mut a: App, sel: Option<vt.Selection>) {
+    if sel is .Some(s) { a.term.set_selection(s) } else { a.term.clear_selection() }
+    a.dirty = true
+}
+
+/// Feeds `n` bytes of `chunk`, pausing where an application names a file with image data.
+/// `vt` confirms animation controls (`a=a`), which kitty never does and applications do not read.
+fn App.feed(mut a: App, mut w: Window, n: u64) needs { std.sys.Fs, std.sys.Stdio, Tty, std.Unsafe, Sys } {
+    if n < FULL_READ {
+        let reset = std.bytes.find(a.chunk, 0, n, b"\x1b[0 q")
+        if reset < n { a.chunk[reset + 2] = match config.CURSOR { .Block => '2', .Underline => '4', .Bar => '6' } }
+    }
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find(a.chunk, at, n, b"\x1b_G")
+        let mute = false
+        if end == at {
+            end = std.num.min(std.bytes.find(a.chunk, at, n, b"\x1b\\") + 2, n)
+            mute = std.bytes.find(a.chunk, at, end, b"a=a") < end
+        }
+        if mute { a.answer(mut w, false) }
+        let step = a.term.feed_until_kitty_transfer(a.chunk.view_of()[at..end])
+        at += step.consumed
+        if step.request is .Some(request) { a.term.complete_kitty_transfer(load_transfer(request)) }
+        if mute { a.answer(mut w, true) }
+    }
+}
+
+fn copy(mut w: Window, primary: bool, encoded: [u8]) {
+    let text = std.enc.base64_decode_vec(encoded, .Standard) catch { std.Malformed { .. } => [] }
+    w.own_selection(primary, move text)
+}
+
+/// `vt` drops clipboard texts longer than `OSC_LIMIT`: those are put together here.
+fn App.copy_long(mut a: App, mut w: Window, n: u64) {
+    let at: u64 = 0
+    while at < n {
+        if a.copied.len() == 0 {
+            let start = std.bytes.find(a.chunk, at, n, COPY)
+            at = if start < n { start } else { std.bytes.find_byte(a.chunk, std.num.max(at, n.saturating_sub(COPY.len() - 1)), n, '\x1b') }
+            if at == n { return }
+            a.copied.push(a.chunk[at])
+            at += 1
+        }
+        let end = std.bytes.find_byte2(a.chunk, at, n, 7, '\x1b')
+        a.copied.append_move(a.chunk.view_of()[at..end].to_vec())
+        at = end
+        let known = std.num.min(a.copied.len(), COPY.len())
+        let ours = a.copied.view_of()[0..known] == COPY[0..known] && a.copied.len() < COPY_LIMIT
+        if ours && end == n { return }
+        let whole = std.mem.take(mut a.copied)
+        if !ours || whole.len() <= OSC_LIMIT + 2 { continue }
+        let text = std.bytes.find_byte(whole, COPY.len(), whole.len(), ';')
+        if text < whole.len() { copy(mut w, whole[COPY.len()] == 'p', whole.view_of()[text + 1..whole.len()]) }
+    }
+}
+
+fn is_ok(reply: [u8]) -> bool { reply.starts_with(b"\x1b_G") && reply.ends_with(b";OK\x1b\\") }
+
+fn App.answer(mut a: App, mut w: Window, mute: bool) needs { std.sys.Fs, std.sys.Stdio, Tty, std.Unsafe, Sys } {
+    a.term.drain_events(mut a.events)
+    let events = std.mem.take(mut a.events)
+    for event in move events {
+        match event {
+            .Reply(bytes) => if (!mute || !is_ok(bytes.view_of())) && a.replied < REPLY_LIMIT {
+                a.replied += bytes.len()
+                a.tx.push_bytes(bytes.view_of())
+            },
+            .Title(title) => if !a.titled { a.title = .Some(move title) },
+            .PromptMark(mark) => a.on_command(mark),
+            .PaletteChanged { .. } => { a.recolor = true },
+            .OscExt(.Notification { title, body }) => a.notify(title, body),
+            .OscExt(.KittyNotification { notification, .. }) => a.gather_notice(notification),
+            .OscExt(.Clipboard { selection, data: .Some(encoded), .. }) => {
+                copy(mut w, selection == "p", encoded.view_of())
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Feeds everything the shell has written, up to a budget that keeps input responsive.
+fn App.read(mut a: App, mut w: Window, ready: i16) needs { std.sys.Fs, std.sys.Stdio, Tty, std.Unsafe, Sys } {
+    let total: u64 = 0
+    while total < READ_BUDGET {
+        let n = Sys.read(a.pty, mut a.chunk, READ_SIZE)
+        if n <= 0 {
+            if total == 0 && ready & POLLHUP != 0 { a.done = true }
+            break
+        }
+        a.copy_long(mut w, n.to_u64())
+        a.feed(mut w, n.to_u64())
+        a.answer(mut w, false)
+        total += n.to_u64()
+        if n.to_u64() < FULL_READ {
+            if total < READ_SIZE && std.perf.now_ns() - a.read_at > FLOOD_GAP_NS { break }
+            let _ = Sys.usleep(NAP_US)
+        }
+    }
+    if total == 0 { return }
+    a.read_at = std.perf.now_ns()
+    a.fed += total
+    a.dirty = true
+    a.flush()
+}
+
+/// Runs a second after something was drawn, at most once per second and never in a flood: returns
+/// every page that can be rebuilt or reread.
+fn App.rest(mut a: App) needs { Sys, std.sys.Fs, std.Unsafe } {
+    a.idle_at = .None
+    a.screen.rest()
+    if a.screen.gpu.len() == 0 { a.grid.rest(mut a.glyphs) }
+    a.images.rest()
+    while a.term.compress_cold_scrollback(COMPRESS_PAGES).has_more {}
+    let _ = std.mem.trim_heap()
+    give_back()
+}
+
+fn App.current_overlay(a: App) -> Overlay {
+    let cursor = a.term.cursor()
+    let row = cursor.row + a.term.viewport_offset()
+    let visible = cursor.visible && a.term.modes().cursor_visible && row < a.grid.rows
+    let shape: u32 = if !visible { 0 } else if !a.focused { 4 } else {
+        match cursor.shape { .Block => 1, .Underline => 2, .Bar => 3 }
+    }
+    let o = Overlay {
+        cursor_row: row, cursor_col: std.num.min(cursor.col, a.grid.cols - 1), cursor_shape: shape,
+        sel_first: 0, sel_last: 0, selected: false,
+    }
+    let .Some(sel) = a.term.selection() else { return o }
+    let range = a.selection_cells(sel)
+    let top = a.abs_row(0) * a.grid.cols
+    let end = top + a.grid.rows * a.grid.cols
+    if range.1 < top || range.0 >= end { return o }
+    o.selected = true
+    o.sel_first = range.0.saturating_sub(top)
+    o.sel_last = std.num.min(range.1, end - 1) - top
+    o
+}
+
+/// First and last selected cells, counted from the oldest line.
+fn App.selection_cells(a: App, sel: vt.Selection) -> (u64, u64) {
+    let ends = sel.ordered()
+    let cols = a.grid.cols
+    let first = ends.0.abs_row * cols + ends.0.col
+    let last = ends.1.abs_row * cols + ends.1.col
+    match sel.kind {
+        .Line => (ends.0.abs_row * cols, ends.1.abs_row * cols + cols - 1),
+        .Word => {
+            while first % cols > 0 && a.is_word(first - 1) { first -= 1 }
+            while last % cols + 1 < cols && a.is_word(last + 1) { last += 1 }
+            (first, last)
+        },
+        _ => (first, last),
+    }
+}
+
+/// The link a program put on a cell, or else the address written there, also across wrapped lines.
+fn App.link_at(a: App, at: (u64, u64)) -> str {
+    if a.term.hyperlink_at(at.0, at.1) is .Some(link) { return link.uri }
+    let cols = a.grid.cols
+    let here = at.0 * cols + at.1
+    let first = here
+    let end = here
+    while first > 0 && (first % cols > 0 || a.term.row_wrapped(first / cols - 1)) && a.in_address(first - 1) { first -= 1 }
+    while end < a.grid.rows * cols && (end == here || end % cols > 0 || a.term.row_wrapped(end / cols - 1)) && a.in_address(end) { end += 1 }
+    let text = std.bytes.Bytes.new()
+    let clicked: u64 = 0
+    for i in first..end {
+        if i == here { clicked = text.len() }
+        let cluster = a.term.grapheme_at(i / cols, i % cols)
+        if cluster.len() > 0 { text.push_str(cluster) } else { let _ = text.push_scalar(a.term.cell(i / cols, i % cols).codepoint()) }
+    }
+    let start = text.len()
+    for scheme in SCHEMES {
+        let reach = std.num.min(clicked + scheme.len(), text.len())
+        if std.bytes.rfind(text.view_of()[0..reach], std.bytes.of_str(scheme)) is .Some(found) {
+            start = if start == text.len() { found } else { std.num.max(start, found) }
+        }
+    }
+    let stop = text.len()
+    while stop > start && ends_sentence(text.view_of()[start..stop]) { stop -= 1 }
+    std.bytes.to_str(text.view_of()[start..stop]) ?? ""
+}
+
+/// Whether the last byte of an address belongs to the sentence around it.
+fn ends_sentence(address: [u8]) -> bool {
+    match address[address.len() - 1] {
+        '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' => true,
+        ')' => std.bytes.find_byte_opt(address, '(') is .None,
+        ']' => std.bytes.find_byte_opt(address, '[') is .None,
+        _ => false,
+    }
+}
+
+fn App.in_address(a: App, index: u64) -> bool {
+    let cp = a.term.cell(index / a.grid.cols, index % a.grid.cols).codepoint()
+    match cp {
+        '"' | '<' | '>' | '`' | '{' | '}' | '|' | '\\' | '^' => false,
+        _ => cp > 32 && cp < 127 || cp > 160 && (cp < 0x2500 || cp > 0x259F),
+    }
+}
+
+fn App.is_word(a: App, index: u64) -> bool {
+    let top = a.abs_row(0)
+    let row = index / a.grid.cols
+    if row < top || row - top >= a.grid.rows { return false }
+    let cp = a.term.cell(row - top, index % a.grid.cols).codepoint()
+    (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '_' || cp > 127
+}
+
+fn App.render(mut a: App, mut w: Window, fonts: [text.font.Face], maps: [[u8]]) needs { Vk, Sys, std.Unsafe, std.sys.Fs } fails { HostError } {
+    if a.term.modes().sync_output {
+        let since = a.sync_since ?? std.perf.now_ns()
+        a.sync_since = .Some(since)
+        if std.perf.now_ns() - since < SYNC_LIMIT_NS { return }
+    }
+    a.sync_since = .None
+    if !a.dirty || !a.frame_due { return }
+    a.hold = .None
+    if a.fed > FLOOD_BYTES && std.perf.now_ns() < a.drawn_at + FLOOD_FRAME_NS {
+        a.hold = .Some(a.drawn_at + FLOOD_FRAME_NS)
+        return
+    }
+    if std.mem.take(mut a.title) is .Some(title) { w.set_title(title) }
+    if a.recolor {
+        a.grid.set_palette(a.term.palette)
+        a.recolor = false
+    }
+    a.grid.sync(a.term, fonts, maps, mut a.glyphs)
+    let top = a.abs_row(0)
+    a.images.sync(a.term, mut a.grid, a.glyphs.size, top)
+    let next = a.current_overlay()
+    let old = a.overlay
+    let slot = a.grid.slot(next.cursor_row % a.grid.rows)
+    if slot != a.old_slot || next.cursor_col != old.cursor_col || next.cursor_shape != old.cursor_shape {
+        if a.old_slot < a.grid.rows { a.grid.dirty[a.old_slot] = true }
+        a.grid.dirty[slot] = true
+        a.old_slot = slot
+    }
+    if (old.selected || next.selected) && a.grid.moved {
+        a.grid.touch(0, a.grid.rows)
+    } else if next != old {
+        for o in [old, next] {
+            if o.selected { a.grid.touch(o.sel_first / a.grid.cols, std.num.min(o.sel_last / a.grid.cols + 1, a.grid.rows)) }
+        }
+    }
+    a.overlay = next
+    a.dirty = false
+    if !a.grid.moved && !a.grid.dirty.contains(true) { return }
+    if a.screen.draw(mut w, mut a.grid, mut a.glyphs, mut a.images, a.term, a.overlay)? {
+        a.frame_due = false
+        if a.fed > FLOOD_BYTES { a.idle_at = .None }
+        a.fed = 0
+        let first = a.drawn_at == 0
+        a.drawn_at = std.perf.now_ns()
+        if a.idle_at is .None { a.idle_at = .Some(a.drawn_at + IDLE_NS) }
+        if first { give_back() }
+    } else {
+        a.dirty = true
+    }
+}

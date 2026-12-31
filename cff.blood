@@ -1,0 +1,337 @@
+/// Draws the PostScript outlines of OpenType fonts (`CFF ` table, Type 2 charstrings), which
+/// `text.font` reads but does not trace. Hints are skipped: `Fit` aligns the edges.
+namespace arteriole
+
+const MAX_DEPTH: u64 = 10
+const MAX_STACK: u64 = 48
+
+/// Where the parts of the table that a glyph needs start.
+@derive(Copy)
+struct Cff { glyphs: u64, global: u64, local: u64, fonts: u64, select: u64 }
+
+struct Tracer { stack: Vec<f32>, x: f32, y: f32, hints: u64, open: bool, width_seen: bool, done: bool }
+
+fn number(d: [u8], at: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..size { if at + i < d.len() { n = (n << 8) | d[at + i].to_u64() } }
+    n
+}
+
+fn index_count(d: [u8], at: u64) -> u64 { number(d, at, 2) }
+
+fn index_entry(d: [u8], at: u64, i: u64) -> (u64, u64) {
+    let count = index_count(d, at)
+    if i >= count { return (0, 0) }
+    let size = number(d, at + 2, 1)
+    let base = at + 2 + (count + 1) * size
+    let start = base + number(d, at + 3 + i * size, size)
+    let end = base + number(d, at + 3 + (i + 1) * size, size)
+    if start > end || end > d.len() { return (0, 0) }
+    (start, end)
+}
+
+fn index_end(d: [u8], at: u64) -> u64 {
+    let count = index_count(d, at)
+    if count == 0 { return at + 2 }
+    index_entry(d, at, count - 1).1
+}
+
+/// Finds the first two operands of a DICT operator; two-byte operators are 1200 + second byte.
+fn dict_value(d: [u8], span: (u64, u64), wanted: u64) -> Option<(u64, u64)> {
+    let at = span.0
+    let last: (u64, u64) = (0, 0)
+    while at < span.1 {
+        let b = d[at].to_u64()
+        at += 1
+        if b <= 21 {
+            let op = b
+            if b == 12 {
+                op = 1200 + number(d, at, 1)
+                at += 1
+            }
+            if op == wanted { return .Some(last) }
+            last = (0, 0)
+            continue
+        }
+        let value: u64 = 0
+        if b == 28 {
+            value = number(d, at, 2)
+            at += 2
+        } else if b == 29 {
+            value = number(d, at, 4)
+            at += 4
+        } else if b == 30 {
+            while at < span.1 && d[at] & 15 != 15 { at += 1 }
+            at += 1
+        } else if b >= 247 && b <= 250 {
+            value = (b - 247) * 256 + number(d, at, 1) + 108
+            at += 1
+        } else if b >= 251 && b <= 254 {
+            at += 1
+        } else if b >= 139 {
+            value = b - 139
+        }
+        last = (last.1, value)
+    }
+    .None
+}
+
+fn local_subrs(d: [u8], dict: (u64, u64)) -> u64 {
+    let .Some(private) = dict_value(d, dict, 18) else { return 0 }
+    let end = std.num.min(private.1 + private.0, d.len())
+    if private.1 >= end { return 0 }
+    if dict_value(d, (private.1, end), 19) is .Some(subrs) { private.1 + subrs.1 } else { 0 }
+}
+
+fn Cff.read(d: [u8]) -> Option<Cff> {
+    let names = number(d, 2, 1)
+    let tops = index_end(d, names)
+    let top = index_entry(d, tops, 0)
+    let global = index_end(d, index_end(d, tops))
+    let .Some(glyphs) = dict_value(d, top, 17) else { return .None }
+    let c = Cff { glyphs: glyphs.1, global, local: local_subrs(d, top), fonts: 0, select: 0 }
+    if dict_value(d, top, 1236) is .Some(fonts) { c.fonts = fonts.1 }
+    if dict_value(d, top, 1237) is .Some(select) { c.select = select.1 }
+    .Some(c)
+}
+
+/// Font dictionary of a glyph in a CID font, by binary search over the ranges.
+fn font_of(d: [u8], select: u64, glyph: u64) -> u64 {
+    if number(d, select, 1) == 0 { return number(d, select + 1 + glyph, 1) }
+    let low: u64 = 0
+    let high = number(d, select + 1, 2)
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if number(d, select + 3 + mid * 3, 2) <= glyph { low = mid } else { high = mid }
+    }
+    number(d, select + 5 + low * 3, 1)
+}
+
+/// Sends the outline of `glyph` to `sink`, in font units. Returns false if the charstring is broken.
+pub fn cff_outline<S: text.font.OutlineSink>(d: [u8], glyph: u64, mut sink: S) -> bool {
+    let .Some(c) = Cff.read(d) else { return false }
+    if c.fonts != 0 { c.local = local_subrs(d, index_entry(d, c.fonts, font_of(d, c.select, glyph))) }
+    let t = Tracer { stack: [], x: 0.0, y: 0.0, hints: 0, open: false, width_seen: false, done: false }
+    let good = t.run(d, c, index_entry(d, c.glyphs, glyph), 0, mut sink)
+    if t.open { sink.close() }
+    good
+}
+
+fn Tracer.move_by<S: text.font.OutlineSink>(mut t: Tracer, dx: f32, dy: f32, mut sink: S) {
+    if t.open { sink.close() }
+    t.open = true
+    t.x += dx
+    t.y += dy
+    sink.move_to(t.x, t.y)
+}
+
+fn Tracer.line_by<S: text.font.OutlineSink>(mut t: Tracer, dx: f32, dy: f32, mut sink: S) {
+    t.x += dx
+    t.y += dy
+    sink.line_to(t.x, t.y)
+}
+
+fn Tracer.curve_by<S: text.font.OutlineSink>(mut t: Tracer, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, mut sink: S) {
+    let x1 = t.x + a
+    let y1 = t.y + b
+    let x2 = x1 + c
+    let y2 = y1 + d
+    t.x = x2 + e
+    t.y = y2 + f
+    sink.cubic_to(x1, y1, x2, y2, t.x, t.y)
+}
+
+/// Measures an outline instead of drawing it.
+struct Extent { x_min: f32, y_min: f32, x_max: f32, y_max: f32 }
+
+fn Extent.grow(mut e: Extent, x: f32, y: f32) {
+    e.x_min = std.num.min(e.x_min, x)
+    e.y_min = std.num.min(e.y_min, y)
+    e.x_max = std.num.max(e.x_max, x)
+    e.y_max = std.num.max(e.y_max, y)
+}
+
+impl text.font.OutlineSink for Extent {
+    fn move_to(mut sink: Extent, x: f32, y: f32) { sink.grow(x, y) }
+    fn line_to(mut sink: Extent, x: f32, y: f32) { sink.grow(x, y) }
+    fn quad_to(mut sink: Extent, cx: f32, cy: f32, x: f32, y: f32) {
+        sink.grow(cx, cy)
+        sink.grow(x, y)
+    }
+    fn cubic_to(mut sink: Extent, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        sink.grow(c1x, c1y)
+        sink.grow(c2x, c2y)
+        sink.grow(x, y)
+    }
+    fn close(mut sink: Extent) {}
+}
+
+fn cff_extent(d: [u8], glyph: u64) -> Option<Extent> {
+    let e = Extent { x_min: 1.0e9, y_min: 1.0e9, x_max: -1.0e9, y_max: -1.0e9 }
+    if cff_outline(d, glyph, mut e) && e.x_max > e.x_min && e.y_max > e.y_min { .Some(move e) } else { .None }
+}
+
+/// The first operator that clears the stack may carry the glyph width before its own operands.
+fn Tracer.drop_width(mut t: Tracer, has_width: bool) {
+    if !t.width_seen && has_width { t.stack = t.stack.view_of()[1..t.stack.len()].to_vec() }
+    t.width_seen = true
+}
+
+fn Tracer.run<S: text.font.OutlineSink>(mut t: Tracer, d: [u8], c: Cff, span: (u64, u64), depth: u64, mut sink: S) -> bool {
+    if depth > MAX_DEPTH || span.0 >= span.1 { return false }
+    let at = span.0
+    while at < span.1 && !t.done {
+        let b = d[at].to_u64()
+        at += 1
+        if b == 28 || b >= 32 {
+            if t.stack.len() >= MAX_STACK { return false }
+            if b == 28 {
+                t.stack.push(number(d, at, 2).to_u16().to_i16().to_f32())
+                at += 2
+            } else if b <= 246 {
+                t.stack.push(b.to_f32() - 139.0)
+            } else if b <= 250 {
+                t.stack.push(((b - 247) * 256 + number(d, at, 1) + 108).to_f32())
+                at += 1
+            } else if b <= 254 {
+                t.stack.push(-((b - 251) * 256 + number(d, at, 1) + 108).to_f32())
+                at += 1
+            } else {
+                t.stack.push(number(d, at, 4).to_u32().to_i32().to_f32() / 65536.0)
+                at += 4
+            }
+            continue
+        }
+        if b == 11 { return true }
+        if b == 10 || b == 29 {
+            if t.stack.len() == 0 { return false }
+            let which = t.stack[t.stack.len() - 1]
+            t.stack.truncate(t.stack.len() - 1)
+            let subrs = if b == 10 { c.local } else { c.global }
+            let count = index_count(d, subrs)
+            let bias: f32 = if count < 1240 { 107.0 } else if count < 33900 { 1131.0 } else { 32768.0 }
+            if subrs == 0 || which + bias < 0.0 { return false }
+            if !t.run(d, c, index_entry(d, subrs, (which + bias).to_u64()), depth + 1, mut sink) { return false }
+            continue
+        }
+        if b == 12 {
+            let op = number(d, at, 1)
+            at += 1
+            if !t.flex(op, mut sink) { return false }
+            t.stack.clear()
+            continue
+        }
+        match b {
+            1 | 3 | 18 | 23 | 19 | 20 => {
+                t.drop_width(t.stack.len() % 2 == 1)
+                t.hints += t.stack.len() / 2
+                if b == 19 || b == 20 { at += (t.hints + 7) / 8 }
+            },
+            21 => {
+                t.drop_width(t.stack.len() > 2)
+                if t.stack.len() < 2 { return false }
+                t.move_by(t.stack[0], t.stack[1], mut sink)
+            },
+            22 | 4 => {
+                t.drop_width(t.stack.len() > 1)
+                if t.stack.len() < 1 { return false }
+                let by = t.stack[0]
+                if b == 22 { t.move_by(by, 0.0, mut sink) } else { t.move_by(0.0, by, mut sink) }
+            },
+            14 => { t.done = true },
+            _ => t.draw(b, mut sink),
+        }
+        t.stack.clear()
+    }
+    true
+}
+
+fn Tracer.draw<S: text.font.OutlineSink>(mut t: Tracer, op: u64, mut sink: S) {
+    let s = std.mem.take(mut t.stack)
+    let n = s.len()
+    let i: u64 = 0
+    match op {
+        5 | 25 => {
+            let lines_end = if op == 25 { n.saturating_sub(6) } else { n }
+            while i + 2 <= lines_end {
+                t.line_by(s[i], s[i + 1], mut sink)
+                i += 2
+            }
+            if op == 25 && i + 6 <= n { t.curve_by(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], mut sink) }
+        },
+        6 | 7 => {
+            for k in 0..n { if (k % 2 == 0) == (op == 6) { t.line_by(s[k], 0.0, mut sink) } else { t.line_by(0.0, s[k], mut sink) } }
+        },
+        8 | 24 => {
+            while i + 6 <= n {
+                t.curve_by(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], mut sink)
+                i += 6
+            }
+            if op == 24 && i + 2 <= n { t.line_by(s[i], s[i + 1], mut sink) }
+        },
+        26 | 27 => {
+            let side: f32 = 0.0
+            if n % 4 == 1 {
+                side = s[0]
+                i = 1
+            }
+            while i + 4 <= n {
+                if op == 26 {
+                    t.curve_by(side, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3], mut sink)
+                } else {
+                    t.curve_by(s[i], side, s[i + 1], s[i + 2], s[i + 3], 0.0, mut sink)
+                }
+                side = 0.0
+                i += 4
+            }
+        },
+        30 | 31 => {
+            let across = op == 31
+            while i + 4 <= n {
+                let extra = if n - i == 5 { s[i + 4] } else { 0.0 }
+                if across {
+                    t.curve_by(s[i], 0.0, s[i + 1], s[i + 2], extra, s[i + 3], mut sink)
+                } else {
+                    t.curve_by(0.0, s[i], s[i + 1], s[i + 2], s[i + 3], extra, mut sink)
+                }
+                across = !across
+                i += 4
+            }
+        },
+        _ => {},
+    }
+}
+
+fn Tracer.flex<S: text.font.OutlineSink>(mut t: Tracer, op: u64, mut sink: S) -> bool {
+    let s = std.mem.take(mut t.stack)
+    match op {
+        34 => {
+            if s.len() < 7 { return false }
+            t.curve_by(s[0], 0.0, s[1], s[2], s[3], 0.0, mut sink)
+            t.curve_by(s[4], 0.0, s[5], -s[2], s[6], 0.0, mut sink)
+        },
+        35 => {
+            if s.len() < 12 { return false }
+            t.curve_by(s[0], s[1], s[2], s[3], s[4], s[5], mut sink)
+            t.curve_by(s[6], s[7], s[8], s[9], s[10], s[11], mut sink)
+        },
+        36 => {
+            if s.len() < 9 { return false }
+            t.curve_by(s[0], s[1], s[2], s[3], s[4], 0.0, mut sink)
+            t.curve_by(s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7]), mut sink)
+        },
+        37 => {
+            if s.len() < 11 { return false }
+            let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+            let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+            t.curve_by(s[0], s[1], s[2], s[3], s[4], s[5], mut sink)
+            if std.f32.abs(dx) > std.f32.abs(dy) {
+                t.curve_by(s[6], s[7], s[8], s[9], s[10], -dy, mut sink)
+            } else {
+                t.curve_by(s[6], s[7], s[8], s[9], -dx, s[10], mut sink)
+            }
+        },
+        _ => return false,
+    }
+    true
+}

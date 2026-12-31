@@ -1,0 +1,103 @@
+/// The libc and libxkbcommon entry points arteriole calls directly. Pointers cross as `u64`.
+namespace arteriole
+
+pub extern service Sys {
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn free(at: u64) = "free"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_words(to: u64, @ptr from: [u32], n: u64) -> u64 = "memcpy"
+    fn copy_cells(to: u64, @ptr from: [Cell], n: u64) -> u64 = "memcpy"
+    fn fill(to: u64, byte: i32, n: u64) -> u64 = "memset"
+    fn socket(domain: i32, kind: i32, proto: i32) -> i32 = "socket"
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "connect"
+    fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 = "sendmsg"
+    fn recvmsg(fd: i32, msg: u64, flags: i32) -> i64 = "recvmsg"
+    fn memfd(@ptr name: [u8], flags: u32) -> i32 = "memfd_create"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn munmap(at: u64, len: u64) -> i32 = "munmap"
+    fn madvise(at: u64, len: u64, advice: i32) -> i32 = "madvise"
+    fn forget(@ptr bytes: [u8], len: u64, advice: i32) -> i32 = "madvise"
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink"
+    fn inotify_init(flags: i32) -> i32 = "inotify_init1"
+    fn inotify_watch(fd: i32, @ptr path: [u8], events: u32) -> i32 = "inotify_add_watch"
+    fn read_link(@ptr path: [u8], @ptr mut out: [u8], n: u64) -> i64 = "readlink"
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 = "pipe2"
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 = "read"
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn poll(@ptr mut fds: [Watch], n: u64, timeout_ms: i32) -> i32 = "poll"
+    fn send(fd: i32, @ptr bytes: [u8], n: u64, flags: i32) -> i64 = "send"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn prctl(what: i32, value: u64) -> i32 = "prctl"
+    fn signal(number: i32, handler: u64) -> u64 = "signal"
+
+    fn xkb_context_new(flags: i32) -> u64 = "xkb_context_new"
+    fn xkb_keymap(ctx: u64, text: u64, format: i32, flags: i32) -> u64 = "xkb_keymap_new_from_string"
+    fn xkb_keymap_unref(keymap: u64) = "xkb_keymap_unref"
+    fn xkb_state_new(keymap: u64) -> u64 = "xkb_state_new"
+    fn xkb_state_unref(state: u64) = "xkb_state_unref"
+    fn xkb_update(state: u64, down: u32, latched: u32, locked: u32, a: u32, b: u32, group: u32) -> i32 = "xkb_state_update_mask"
+    fn xkb_sym(state: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym"
+    fn xkb_utf8(state: u64, key: u32, @ptr mut out: [u8], n: u64) -> i32 = "xkb_state_key_get_utf8"
+    fn xkb_layout(state: u64, key: u32) -> u32 = "xkb_state_key_get_layout"
+    fn xkb_level_syms(keymap: u64, key: u32, layout: u32, level: u32, mut syms: u64) -> i32 = "xkb_keymap_key_get_syms_by_level"
+    fn xkb_mod_active(state: u64, @ptr name: [u8], kind: i32) -> i32 = "xkb_state_mod_name_is_active"
+    fn xkb_repeats(keymap: u64, key: u32) -> i32 = "xkb_keymap_key_repeats"
+    fn xkb_sym_utf32(sym: u32) -> u32 = "xkb_keysym_to_utf32"
+    fn compose_table(ctx: u64, @ptr locale: [u8], flags: i32) -> u64 = "xkb_compose_table_new_from_locale"
+    fn compose_state(table: u64, flags: i32) -> u64 = "xkb_compose_state_new"
+    fn compose_feed(state: u64, sym: u32) -> i32 = "xkb_compose_state_feed"
+    fn compose_status(state: u64) -> i32 = "xkb_compose_state_get_status"
+    fn compose_utf8(state: u64, @ptr mut out: [u8], n: u64) -> i32 = "xkb_compose_state_get_utf8"
+    fn compose_reset(state: u64) = "xkb_compose_state_reset"
+}
+
+@repr(C) @derive(Copy)
+pub struct Watch { pub fd: i32, pub events: i16, pub ready: i16 }
+
+pub const MADV_DONTNEED: i32 = 4
+pub const MADV_REMOVE: i32 = 9
+pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
+pub const O_NONBLOCK_CLOEXEC: i32 = 0x80800
+pub const O_CLOEXEC: i32 = 0x80000
+pub const CLOEXEC: i32 = 0x80000
+
+pub fn peek<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+pub fn poke<T: std.Copy>(at: u64, move value: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move value) }
+
+/// Drops the pages of the heap that hold only zeros: untouched ones read the same.
+fn drop_zeros(from: u64, to: u64) needs { Sys, std.Unsafe } {
+    let run = from
+    let page = from
+    while page < to {
+        let at = page
+        while at < page + PAGE && peek<u64>(at) == 0 { at += 8 }
+        if at < page + PAGE {
+            if run < page { let _ = Sys.madvise(run, page - run, MADV_DONTNEED) }
+            run = page + PAGE
+        }
+        page += PAGE
+    }
+    if run < to { let _ = Sys.madvise(run, to - run, MADV_DONTNEED) }
+}
+
+/// Gives back what costs nothing to have again: blank heap pages, and the read-only pages of the
+/// program and its libraries, which come back from the page cache. Only code and the first segment of a
+/// file: later ones may hold relocated addresses.
+pub fn give_back() needs { Sys, std.sys.Fs, std.Unsafe } {
+    let maps = std.sys.Fs.read_text("/proc/self/maps") catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    for line in maps.split("\n") {
+        let heap = line.ends_with("[heap]")
+        if !heap && (!line.contains("/") || !(line.contains(" r-xp ") || line.contains(" r--p 00000000 "))) { continue }
+        let ends: [u64; 2] = [0; 2]
+        let side: u64 = 0
+        for c in std.bytes.of_str(line) {
+            if c == ' ' { break }
+            if c == '-' { side = 1 } else { ends[side] = ends[side] * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u64() }
+        }
+        if heap { drop_zeros(ends[0], ends[1]) } else { let _ = Sys.madvise(ends[0], ends[1] - ends[0], MADV_DONTNEED) }
+    }
+}

@@ -1,0 +1,9 @@
+/arteriole
+/.arteriole.new
+/.build.lock
+/.config.built
+/build.log
+/arch/pkg/
+/arch/src/
+/arch/*.tar.gz
+/arch/*.pkg.tar.*

@@ -1,0 +1,116 @@
+/// The desktop's light or dark preference, asked and followed over the D-Bus session socket.
+namespace arteriole
+
+pub enum Appearance { System, Light, Dark }
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const BUS: str = "org.freedesktop.DBus"
+const REPLY_MS: i32 = 200
+const MSG_NOSIGNAL: i32 = 0x4000
+const PREFER_DARK: u32 = 1
+
+pub struct Desktop { pub fd: i32, inbox: Vec<u8>, pub dark: bool }
+
+fn push_field(mut b: std.bytes.Bytes, code: u8, kind: u8, text: str) {
+    while b.len() % 8 != 0 { b.push_byte(0) }
+    b.push_byte(code)
+    b.push_byte(1)
+    b.push_byte(kind)
+    b.push_byte(0)
+    if kind == 'g' { b.push_byte(text.len().to_u8()) } else { b.push_u32_le(text.len().to_u32()) }
+    b.push_str(text)
+    b.push_byte(0)
+}
+
+/// A method call whose arguments are all strings.
+fn call(serial: u32, to: str, path: str, interface: str, member: str, args: [str]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    let kinds = ""
+    for a in args {
+        while body.len() % 4 != 0 { body.push_byte(0) }
+        body.push_u32_le(a.len().to_u32())
+        body.push_str(a)
+        body.push_byte(0)
+        kinds.push("s")
+    }
+    let fields = std.bytes.Bytes.new()
+    push_field(mut fields, 1, 'o', path)
+    push_field(mut fields, 2, 's', interface)
+    push_field(mut fields, 3, 's', member)
+    push_field(mut fields, 6, 's', to)
+    push_field(mut fields, 8, 'g', kinds)
+    let out = std.bytes.Bytes.new()
+    for b in [108u8, 1, 0, 1] { out.push_byte(b) }
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(serial)
+    out.push_u32_le(fields.len().to_u32())
+    out.push_bytes(fields.view_of())
+    while out.len() % 8 != 0 { out.push_byte(0) }
+    out.push_bytes(body.view_of())
+    out
+}
+
+pub fn Desktop.open() -> Desktop needs { Sys, std.sys.Env } {
+    let d = Desktop { fd: -1, inbox: [], dark: config.APPEARANCE is .Dark }
+    if !(config.APPEARANCE is .System) { return d }
+    let named = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    let path = "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/bus"
+    for part in named.split(",") { if part.starts_with("unix:path=") { path = part[10..part.len()].clone() } }
+    let fd = Sys.socket(1, 1 | O_NONBLOCK_CLOEXEC, 0)
+    let address = unix_address(path)
+    if fd < 0 || Sys.connect(fd, address.view_of(), address.len().to_u32()) != 0 {
+        let _ = Sys.close(fd)
+        return d
+    }
+    d.fd = fd
+    let hello = std.bytes.Bytes.new()
+    hello.push_str("\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n")
+    hello.push_bytes(call(1, BUS, "/org/freedesktop/DBus", BUS, "Hello", []).view_of())
+    let rule = "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance',arg1='color-scheme'"
+    hello.push_bytes(call(2, BUS, "/org/freedesktop/DBus", BUS, "AddMatch", [rule]).view_of())
+    let ask = call(3, PORTAL, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "ReadOne", ["org.freedesktop.appearance", "color-scheme"])
+    hello.push_bytes(ask.view_of())
+    let _ = Sys.send(fd, hello.view_of(), hello.len(), MSG_NOSIGNAL)
+    let due = std.perf.now_ns() + REPLY_MS.to_u64() * 1_000_000
+    while d.fd >= 0 && std.perf.now_ns() < due {
+        let ready: Vec<Watch> = [Watch { fd, events: POLLIN, ready: 0 }]
+        let _ = Sys.poll(mut ready, 1, REPLY_MS)
+        if d.receive() { break }
+    }
+    d
+}
+
+/// Call it when `fd` is readable. Returns whether the bus told the preference.
+pub fn Desktop.receive(mut d: Desktop) -> bool needs { Sys } {
+    let piece: Vec<u8> = Vec.filled(4096, 0)
+    let n = Sys.read(d.fd, mut piece, 4096)
+    if n == 0 {
+        let _ = Sys.close(d.fd)
+        d.fd = -1
+    }
+    if n <= 0 { return false }
+    piece.truncate(n.to_u64())
+    d.inbox.append_copy(piece)
+    let at: u64 = 0
+    while d.inbox.len() > at && d.inbox[at] != 108 {
+        let end = std.bytes.find(d.inbox, at, d.inbox.len(), b"\r\n")
+        if end == d.inbox.len() { break }
+        at = end + 2
+    }
+    let told = false
+    while at + 16 <= d.inbox.len() && d.inbox[at] == 108 {
+        let body = std.bytes.load_u32_le(d.inbox, at + 4).to_u64()
+        let start = at + 16 + (std.bytes.load_u32_le(d.inbox, at + 12).to_u64() + 7) / 8 * 8
+        let end = start + body
+        if end > d.inbox.len() { break }
+        let answer = d.inbox[at + 1] == 2 && body == 8 && d.inbox[start + 1] == 'u'
+        let signal = d.inbox[at + 1] == 4 && std.bytes.find(d.inbox, start, end, b"color-scheme") < end
+        if answer || signal {
+            d.dark = std.bytes.load_u32_le(d.inbox, end - 4) == PREFER_DARK
+            told = true
+        }
+        at = end
+    }
+    d.inbox = d.inbox.view_of()[at..d.inbox.len()].to_vec()
+    told
+}

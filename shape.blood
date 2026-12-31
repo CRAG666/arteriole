@@ -1,0 +1,167 @@
+/// The part of OpenType shaping a terminal needs: ligatures and single contextual swaps from GSUB.
+namespace arteriole
+
+const LIGATURE: u64 = 4
+const CHAIN: u64 = 6
+const EXTENSION: u64 = 7
+const NOTHING: u64 = 0xFFFF_FFFF
+
+/// Replaces a glyph covered by `at` between one covered by `before` and one by `after`.
+@derive(Copy)
+struct Swap { before: u64, at: u64, after: u64, lookup: u64 }
+
+/// What a font does to plain text. The bits of `starts` and `swapped` are the ASCII characters that
+/// can begin a ligature or be swapped, so other text costs one test per cell.
+pub struct Shaper { starts: [u64; 2], swapped: [u64; 2], ligatures: Vec<u64>, swaps: Vec<Swap> }
+
+fn be16(b: [u8], at: u64) -> u64 { if at + 2 <= b.len() { b[at].to_u64() << 8 | b[at + 1].to_u64() } else { 0 } }
+fn be32(b: [u8], at: u64) -> u64 { be16(b, at) << 16 | be16(b, at + 2) }
+
+fn tag(a: u8, b: u8, c: u8, d: u8) -> text.font.Tag { text.font.Tag.from_bytes([a, b, c, d]) }
+
+/// Position of `glyph` in an OpenType coverage table, by binary search.
+fn covered(b: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let ranges = be16(b, at) == 2
+    let step: u64 = if ranges { 6 } else { 2 }
+    let low: u64 = 0
+    let high = be16(b, at + 2)
+    while low < high {
+        let mid = (low + high) / 2
+        let entry = at + 4 + mid * step
+        let first = be16(b, entry)
+        if glyph < first {
+            high = mid
+        } else if glyph > (if ranges { be16(b, entry + 2) } else { first }) {
+            low = mid + 1
+        } else {
+            return .Some(if ranges { be16(b, entry + 4) + glyph - first } else { mid })
+        }
+    }
+    .None
+}
+
+/// The ligature a run of glyphs starts with in a GSUB subtable, and how many glyphs it takes.
+fn ligature_in(b: [u8], table: u64, run: [u64]) -> Option<(u64, u64)> {
+    let .Some(nth) = covered(b, table + be16(b, table + 2), run[0]) else { return .None }
+    let set = table + be16(b, table + 6 + nth * 2)
+    for i in 0..be16(b, set) {
+        let ligature = set + be16(b, set + 2 + i * 2)
+        let parts = be16(b, ligature + 2)
+        if parts < 2 || parts > run.len() { continue }
+        let same = true
+        for k in 1..parts { same = same && run[k] == be16(b, ligature + 2 + k * 2) }
+        if same { return .Some((be16(b, ligature), parts)) }
+    }
+    .None
+}
+
+/// Subtables of a lookup, seen through extensions, as (type, offset).
+fn subtables(b: [u8], index: u64) -> Vec<(u64, u64)> {
+    let lookups = be16(b, 8)
+    let lookup = lookups + be16(b, lookups + 2 + index * 2)
+    let out: Vec<(u64, u64)> = []
+    for k in 0..be16(b, lookup + 4) {
+        let kind = be16(b, lookup)
+        let table = lookup + be16(b, lookup + 6 + k * 2)
+        if kind == EXTENSION { out.push((be16(b, table + 2), table + be32(b, table + 4))) } else { out.push((kind, table)) }
+    }
+    out
+}
+
+/// Reads a chaining rule with one glyph on each side at most and a single swap.
+fn swap_of(b: [u8], table: u64) -> Option<Swap> {
+    if be16(b, table) != 3 { return .None }
+    let at = table + 2
+    let covers: [u64; 3] = [NOTHING; 3]
+    for side in 0..3u64 {
+        let count = be16(b, at)
+        if count > 1 || (side == 1 && count != 1) { return .None }
+        if count == 1 { covers[side] = table + be16(b, at + 2) }
+        at += 2 + count * 2
+    }
+    if be16(b, at) != 1 { return .None }
+    .Some(Swap { before: covers[0], at: covers[1], after: covers[2], lookup: be16(b, at + 4) })
+}
+
+pub fn Shaper.new(face: text.font.Face) -> Shaper {
+    let s = Shaper { starts: [0; 2], swapped: [0; 2], ligatures: [], swaps: [] }
+    let .Some(b) = face.table_bytes(tag('G', 'S', 'U', 'B')) else { return s }
+    let features = be16(b, 6)
+    let seen: Vec<u64> = []
+    for i in 0..be16(b, features) {
+        let record = features + 2 + i * 6
+        let name = b[record..record + 4]
+        if !(name == b"liga" || name == b"calt") { continue }
+        let feature = features + be16(b, record + 4)
+        for k in 0..be16(b, feature + 2) {
+            let index = be16(b, feature + 4 + k * 2)
+            if seen.contains(index) { continue }
+            seen.push(index)
+            for t in subtables(b, index) {
+                if t.0 == LIGATURE { s.ligatures.push(t.1) }
+                if t.0 == CHAIN { if swap_of(b, t.1) is .Some(swap) { s.swaps.push(swap) } }
+            }
+        }
+    }
+    for cp in 33..127u32 {
+        let .Some(glyph) = face.glyph_id(cp) else { continue }
+        let id = glyph.to_u32().to_u64()
+        for table in s.ligatures { if covered(b, table + be16(b, table + 2), id) is .Some(_) { s.starts[(cp / 64).to_u64()] |= 1 << (cp % 64).to_u64() } }
+        for swap in s.swaps { if covered(b, swap.at, id) is .Some(_) { s.swapped[(cp / 64).to_u64()] |= 1 << (cp % 64).to_u64() } }
+    }
+    s
+}
+
+fn id_of(face: text.font.Face, cp: u32) -> u64 { if face.glyph_id(cp) is .Some(g) { g.to_u32().to_u64() } else { NOTHING } }
+
+fn holds(set: [u64; 2], cp: u32) -> bool { cp < 128 && (set[(cp / 64).to_u64()] >> (cp % 64).to_u64()) & 1 == 1 }
+
+pub fn Shaper.starts_ligature(s: Shaper, cp: u32) -> bool { holds(s.starts, cp) }
+pub fn Shaper.may_swap(s: Shaper, cp: u32) -> bool { holds(s.swapped, cp) }
+
+/// Glyph and length of the ligature `cps` starts with.
+pub fn Shaper.ligature(s: Shaper, face: text.font.Face, cps: [u32]) -> Option<(u64, u64)> {
+    let .Some(b) = face.table_bytes(tag('G', 'S', 'U', 'B')) else { return .None }
+    let run: Vec<u64> = []
+    for cp in cps { run.push(id_of(face, cp)) }
+    for table in s.ligatures { if ligature_in(b, table, run) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// The glyph that takes the place of `cp` between its neighbours, such as the cross in `0x1F`.
+pub fn Shaper.swap(s: Shaper, face: text.font.Face, before: u32, cp: u32, after: u32) -> Option<u64> {
+    let .Some(b) = face.table_bytes(tag('G', 'S', 'U', 'B')) else { return .None }
+    let id = id_of(face, cp)
+    for swap in s.swaps {
+        if swap.before != NOTHING && covered(b, swap.before, id_of(face, before)) is .None { continue }
+        if swap.after != NOTHING && covered(b, swap.after, id_of(face, after)) is .None { continue }
+        if covered(b, swap.at, id) is .None { continue }
+        for t in subtables(b, swap.lookup) {
+            let .Some(nth) = covered(b, t.1 + be16(b, t.1 + 2), id) else { continue }
+            if t.0 == 1 { return .Some(if be16(b, t.1) == 1 { (id + be16(b, t.1 + 4)) & 0xFFFF } else { be16(b, t.1 + 6 + nth * 2) }) }
+        }
+    }
+    .None
+}
+
+/// The glyph a cluster of several characters starts with once the font's ligatures are applied:
+/// flags, skin tones and joined emoji.
+pub fn cluster_glyph(face: text.font.Face, cps: [u32]) -> Option<text.font.GlyphId> {
+    let run: Vec<u64> = []
+    for cp in cps { if face.glyph_id(cp) is .Some(glyph) { run.push(glyph.to_u32().to_u64()) } }
+    if run.len() == 0 { return .None }
+    if face.table_bytes(tag('G', 'S', 'U', 'B')) is .Some(b) {
+        for i in 0..be16(b, be16(b, 8)) {
+            for t in subtables(b, i) {
+                if t.0 != LIGATURE || run.len() < 2 { continue }
+                if ligature_in(b, t.1, run) is .Some(found) {
+                    let joined: Vec<u64> = [found.0]
+                    for rest in run[found.1..run.len()] { joined.push(rest) }
+                    run = joined
+                    break
+                }
+            }
+        }
+    }
+    .Some(text.font.GlyphId.from_u16(run[0].to_u16()))
+}

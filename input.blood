@@ -1,0 +1,425 @@
+/// Seat, clipboard and event-loop half of the Wayland window.
+namespace arteriole
+
+const CURSOR_TEXT: u32 = 9
+/// A source that never ends must not fill the memory.
+const PASTE_LIMIT: u64 = 1 << 26
+/// Wayland messages hold at most 4096 bytes.
+const TITLE_LIMIT: u64 = 2048
+/// Repeats per second.
+const REPEAT_LIMIT: u32 = 1000
+
+fn Window.on_seat(mut w: Window, seat: u32, caps: u32) {
+    if caps & 1 == 0 && w.pointer != 0 {
+        if w.cursor_shape != 0 { w.send(w.cursor_shape, 0, []) }
+        w.send(w.pointer, 1, [])
+        w.pointer = 0
+        w.cursor_shape = 0
+        w.entered = 0
+    }
+    if caps & 2 == 0 && w.keyboard != 0 {
+        w.send(w.keyboard, 0, [])
+        w.keyboard = 0
+        w.repeat = .None
+    }
+    if caps & 1 != 0 && w.pointer == 0 {
+        w.pointer = w.new_id(.Pointer)
+        w.send(seat, 0, [w.pointer])
+        if w.global(.CursorManager) != 0 {
+            w.cursor_shape = w.new_id(.CursorShape)
+            w.send(w.global(.CursorManager), 1, [w.cursor_shape, w.pointer])
+        }
+    }
+    if caps & 2 != 0 && w.keyboard == 0 {
+        w.keyboard = w.new_id(.Keyboard)
+        w.send(seat, 1, [w.keyboard])
+    }
+}
+
+fn Window.show_pointer(mut w: Window) {
+    w.pointer_hidden = false
+    if w.cursor_shape != 0 { w.send(w.cursor_shape, 1, [w.entered, CURSOR_TEXT]) }
+}
+
+/// Hides the pointer until it moves.
+pub fn Window.hide_pointer(mut w: Window) {
+    if w.entered == 0 || w.pointer_hidden || w.cursor_shape == 0 { return }
+    w.pointer_hidden = true
+    w.send(w.pointer, 0, [w.entered, 0, 0, 0])
+}
+
+fn Window.on_pointer(mut w: Window, opcode: u32, body: [u8]) needs { Sys } {
+    match opcode {
+        0 => {
+            w.pointer_x = fixed(body, 2) * w.scale
+            w.pointer_y = fixed(body, 3) * w.scale
+            w.entered = word(body, 0)
+            w.show_pointer()
+        },
+        2 => {
+            w.pointer_x = fixed(body, 1) * w.scale
+            w.pointer_y = fixed(body, 2) * w.scale
+            if w.pointer_hidden { w.show_pointer() }
+            let n = w.inputs.len()
+            if n == 0 || !(w.inputs[n - 1] is .Motion) { w.inputs.push(.Motion) }
+        },
+        3 => {
+            w.serial = word(body, 0)
+            w.inputs.push(.Button { code: word(body, 2), pressed: word(body, 3) == 1, mods: w.mods() })
+        },
+        4 => if word(body, 1) == 0 && !w.wheel_exact { w.wheel += fixed(body, 2) / 15.0 },
+        5 => {
+            if w.wheel != 0.0 { w.inputs.push(.Scroll { steps: w.wheel }) }
+            w.wheel = 0.0
+            w.wheel_exact = false
+        },
+        9 => if word(body, 0) == 0 {
+            if !w.wheel_exact { w.wheel = 0.0 }
+            w.wheel_exact = true
+            w.wheel += word(body, 1).to_i32().to_f32() / 120.0
+        },
+        _ => {},
+    }
+}
+
+fn Window.on_keyboard(mut w: Window, opcode: u32, body: [u8]) needs { Sys, std.Unsafe } {
+    match opcode {
+        0 => w.on_keymap(word(body, 1).to_u64()),
+        1 => {
+            w.serial = word(body, 0)
+            w.inputs.push(.Focus(true))
+        },
+        2 => {
+            w.repeat = .None
+            w.inputs.push(.Focus(false))
+        },
+        3 => {
+            w.serial = word(body, 0)
+            if w.state == 0 || word(body, 2) > std.u32.MAX - 8 { return }
+            let key = word(body, 2) + 8
+            if word(body, 3) != 0 {
+                w.press(key, .Press)
+                if w.repeat_rate > 0 && Sys.xkb_repeats(w.keymap, key) == 1 {
+                    w.repeat = .Some(Repeat { key, due: std.perf.now_ns() + w.repeat_delay.to_u64() * 1_000_000 })
+                }
+            } else {
+                if w.repeat is .Some(r) { if r.key == key { w.repeat = .None } }
+                w.press(key, .Release)
+            }
+        },
+        4 => if w.state != 0 {
+            let _ = Sys.xkb_update(w.state, word(body, 1), word(body, 2), word(body, 3), 0, 0, word(body, 4))
+        },
+        5 => {
+            w.repeat_rate = std.num.min(word(body, 0), REPEAT_LIMIT)
+            w.repeat_delay = word(body, 1)
+            if w.repeat_rate == 0 { w.repeat = .None }
+        },
+        _ => {},
+    }
+}
+
+fn Window.on_keymap(mut w: Window, size: u64) needs { Sys, std.Unsafe } {
+    let .Some(fd) = w.in_fds.pop_front() else { return }
+    let text = Sys.mmap(0, size, 1, 2, fd, 0)
+    let _ = Sys.close(fd)
+    if text == std.u64.MAX { return }
+    let keymap = Sys.xkb_keymap(w.xkb, text, 1, 0)
+    let _ = Sys.munmap(text, size)
+    if keymap == 0 { return }
+    if w.state != 0 { Sys.xkb_state_unref(w.state) }
+    if w.keymap != 0 { Sys.xkb_keymap_unref(w.keymap) }
+    w.keymap = keymap
+    w.state = Sys.xkb_state_new(keymap)
+}
+
+fn Window.level_char(w: Window, key: u32, level: u32) -> u32 needs { Sys, std.Unsafe } {
+    let syms: u64 = 0
+    let n = Sys.xkb_level_syms(w.keymap, key, Sys.xkb_layout(w.state, key), level, mut syms)
+    if n > 0 { Sys.xkb_sym_utf32(peek<u32>(syms)) } else { 0 }
+}
+
+fn Window.mod_active(w: Window, name: str) -> bool needs { Sys } {
+    Sys.xkb_mod_active(w.state, std.bytes.of_str(name), 8) == 1
+}
+
+pub fn Window.mods(w: Window) -> vt.KeyMods needs { Sys } {
+    if w.state == 0 { return vt.KeyMods {} }
+    vt.KeyMods {
+        shift: w.mod_active("Shift\0"),
+        ctrl: w.mod_active("Control\0"),
+        alt: w.mod_active("Mod1\0"),
+        super_key: w.mod_active("Mod4\0"),
+    }
+}
+
+fn utf8(bytes: [u8], n: i32) -> str {
+    if n <= 0 || n.to_u64() >= bytes.len() { return "" }
+    std.bytes.to_str(bytes[0..n.to_u64()]) ?? ""
+}
+
+/// Dead keys and Multi_key start a compose sequence; its table loads on first use only.
+fn Window.compose_text(mut w: Window, sym: u32) -> Option<str> needs { Sys } {
+    if w.compose == 0 {
+        let dead = (sym >= 0xFE50 && sym <= 0xFE93) || sym == 0xFF20
+        if !dead { return .None }
+        let table = Sys.compose_table(w.xkb, std.bytes.of_str("en_US.UTF-8\0"), 0)
+        if table == 0 { return .None }
+        w.compose = Sys.compose_state(table, 0)
+    }
+    if Sys.compose_feed(w.compose, sym) == 0 { return .None }
+    match Sys.compose_status(w.compose) {
+        1 => .Some(""),
+        2 => {
+            let buffer: Vec<u8> = Vec.filled(64, 0)
+            let n = Sys.compose_utf8(w.compose, mut buffer, 64)
+            Sys.compose_reset(w.compose)
+            .Some(utf8(buffer, n))
+        },
+        3 => {
+            Sys.compose_reset(w.compose)
+            .Some("")
+        },
+        _ => .None,
+    }
+}
+
+fn Window.press(mut w: Window, key: u32, action: vt.KeyAction) needs { Sys, std.Unsafe } {
+    let sym = Sys.xkb_sym(w.state, key)
+    let buffer: Vec<u8> = Vec.filled(64, 0)
+    let n = Sys.xkb_utf8(w.state, key, mut buffer, 64)
+    let text = utf8(buffer, n)
+    if action is .Press {
+        if w.compose_text(sym) is .Some(composed) {
+            if composed.len() == 0 { return }
+            w.inputs.push(.Key(KeyPress { sym: 0, action, mods: vt.KeyMods {}, text: composed.clone(), plain: 0, shifted: 0 }))
+            return
+        }
+    }
+    let mods = vt.KeyMods { caps_lock: w.mod_active("Lock\0"), num_lock: w.mod_active("Mod2\0"), ..w.mods() }
+    let plain = w.level_char(key, 0)
+    let shifted = w.level_char(key, 1)
+    w.inputs.push(.Key(KeyPress { sym, action, mods, text, plain, shifted }))
+}
+
+/// The writing end stays blocking: it is shared with the program that sends the text, and most of
+/// them cut what does not fit in the pipe at once.
+fn Window.receive_offer(mut w: Window, offer: u32, primary: bool) needs { Sys, std.Unsafe } {
+    let ends: Vec<i32> = [0, 0]
+    if Sys.pipe2(mut ends, O_CLOEXEC) != 0 { return }
+    w.paste_fd = ends[0]
+    w.paste = []
+    w.out_fds.push(ends[1])
+    w.send_text(offer, if primary { 0 } else { 1 }, TEXT_MIME)
+    w.flush()
+}
+
+pub fn Window.request_paste(mut w: Window, primary: bool) needs { Sys, std.Unsafe } {
+    let own = if primary { w.primary_source } else { w.clip_source }
+    if own != 0 {
+        w.inputs.push(.Paste(if primary { w.primary_text.clone() } else { w.clip_text.clone() }))
+        return
+    }
+    let offer = if primary { w.primary_offer } else { w.clip_offer }
+    if offer == 0 { return }
+    if w.paste_fd >= 0 { let _ = Sys.close(w.paste_fd) }
+    w.receive_offer(offer, primary)
+}
+
+pub fn Window.own_selection(mut w: Window, primary: bool, move bytes: Vec<u8>) {
+    let manager = w.global(if primary { .PrimaryManager } else { .DataManager })
+    let device = if primary { w.primary_device } else { w.data_device }
+    if device == 0 || bytes.len() == 0 { return }
+    let source = w.new_id(if primary { .PrimarySource } else { .DataSource })
+    w.send(manager, 0, [source])
+    w.send_text(source, 0, TEXT_MIME)
+    w.send_text(source, 0, LEGACY_MIME)
+    w.send(device, if primary { 0 } else { 1 }, [source, w.serial])
+    if primary {
+        if w.primary_source != 0 { w.send(w.primary_source, 1, []) }
+        w.primary_source = source
+        w.primary_text = move bytes
+    } else {
+        if w.clip_source != 0 { w.send(w.clip_source, 1, []) }
+        w.clip_source = source
+        w.clip_text = move bytes
+    }
+}
+
+fn Window.serve(mut w: Window, primary: bool) {
+    let .Some(fd) = w.in_fds.pop_front() else { return }
+    let bytes = if primary { w.primary_text.clone() } else { w.clip_text.clone() }
+    w.sends.push(Outgoing { fd, bytes: move bytes, sent: 0 })
+}
+
+/// Writes to the programs that can take more: `ready` is in the order of `w.sends`. From the last to
+/// the first, because removing one moves the last into its place.
+fn Window.pump_sends(mut w: Window, ready: [Watch]) needs { Sys } {
+    let i = ready.len()
+    while i > 0 {
+        i -= 1
+        if ready[i].ready == 0 { continue }
+        let rest = w.sends[i].bytes.view_of()[w.sends[i].sent..w.sends[i].bytes.len()]
+        let n = if rest.len() == 0 { 0 } else { Sys.write(w.sends[i].fd, rest, std.num.min(rest.len(), 4096)) }
+        if n <= 0 {
+            let _ = Sys.close(w.sends[i].fd)
+            let _ = w.sends.swap_remove(i) catch { std.NotFound { .. } => return }
+        } else {
+            w.sends[i].sent += n.to_u64()
+        }
+    }
+}
+
+fn Window.pump_paste(mut w: Window) needs { Sys } {
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    let n = Sys.read(w.paste_fd, mut chunk, 65536)
+    if n > 0 && w.paste.len() < PASTE_LIMIT {
+        chunk.truncate(n.to_u64())
+        w.paste.append_move(move chunk)
+        return
+    }
+    let _ = Sys.close(w.paste_fd)
+    w.paste_fd = -1
+    let whole = std.mem.take(mut w.paste)
+    w.inputs.push(.Paste(move whole))
+}
+
+/// Sleeps until the compositor, the shell or a deadline needs attention. Returns whether the
+/// shell side is readable. With nothing pending this blocks forever, so idle costs no CPU.
+/// Sleeps until something happens; returns what is ready on the pty and whether `extra` is.
+pub fn Window.wait(mut w: Window, pty: i32, pty_events: i16, extra: [i32; 2], deadline: Option<u64>) -> (i16, bool, bool) needs { Sys, std.Unsafe } {
+    w.flush()
+    let watches: Vec<Watch> = [
+        Watch { fd: w.fd, events: POLLIN, ready: 0 },
+        Watch { fd: pty, events: pty_events, ready: 0 },
+        Watch { fd: w.paste_fd, events: POLLIN, ready: 0 },
+        Watch { fd: extra[0], events: POLLIN, ready: 0 },
+        Watch { fd: extra[1], events: POLLIN, ready: 0 },
+    ]
+    for s in w.sends { watches.push(Watch { fd: s.fd, events: POLLOUT, ready: 0 }) }
+    let due = deadline
+    if w.repeat is .Some(r) { due = .Some(std.num.min(r.due, due ?? std.u64.MAX)) }
+    let timeout: i32 = if due is .Some(at) {
+        let now = std.perf.now_ns()
+        if at <= now { 0 } else { std.num.min((at - now + 999_999) / 1_000_000, 60_000).to_i32() }
+    } else {
+        -1
+    }
+    let count = watches.len()
+    let _ = Sys.poll(mut watches, count, if w.inputs.len() > 0 { 0 } else { timeout })
+    let sending = watches.view_of()[5..watches.len()].to_vec()
+    if watches[0].ready != 0 { w.receive() }
+    if w.paste_fd >= 0 && watches[2].ready != 0 { w.pump_paste() }
+    if watches.len() > 5 { w.pump_sends(sending) }
+    if w.repeat is .Some(r) {
+        let now = std.perf.now_ns()
+        if now >= r.due {
+            w.press(r.key, .Repeat)
+            w.repeat = .Some(Repeat { key: r.key, due: now + 1_000_000_000 / w.repeat_rate.to_u64() })
+        }
+    }
+    (watches[1].ready, watches[3].ready != 0, watches[4].ready != 0)
+}
+
+/// A window smaller than the smallest grid is drawn at that size and squeezed.
+pub fn Window.pixels(w: Window) -> (u32, u32) {
+    let width = std.f32.round(w.logical.0.to_f32() * w.scale).to_u32()
+    let height = std.f32.round(w.logical.1.to_f32() * w.scale).to_u32()
+    (std.num.max(width, w.least.0), std.num.max(height, w.least.1))
+}
+
+pub fn Window.set_logical(mut w: Window, width: u32, height: u32) { w.logical = (width, height) }
+
+pub fn Window.set_title(mut w: Window, title: str) {
+    let end = std.num.min(title.len(), TITLE_LIMIT)
+    let bytes = std.bytes.of_str(title)
+    while end < bytes.len() && end > 0 && bytes[end] & 0xC0 == 0x80 { end -= 1 }
+    w.send_text(w.toplevel, 2, std.bytes.to_str(bytes.view_of()[0..end]) ?? "")
+}
+
+/// Attaches a finished buffer, reports the changed rows and asks for the next frame signal.
+pub fn Window.present(mut w: Window, buffer: u32, bands: [(u32, u32, u32)]) {
+    let done = w.new_id(.FrameDone)
+    w.send(w.surface, 3, [done])
+    w.send(w.surface, 1, [buffer, 0, 0])
+    for band in bands { w.send(w.surface, 9, [0, band.0, band.2, band.1]) }
+    w.send(w.viewport, 2, [w.logical.0, w.logical.1])
+    w.send(w.surface, 6, [])
+}
+
+pub fn unix_address(path: str) -> std.bytes.Bytes {
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(1)
+    address.push_str(path)
+    address.push_byte(0)
+    address
+}
+
+pub fn Window.open(title: str, class: str) -> Window needs { Sys, std.Unsafe, std.sys.Env } fails { HostError } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+    let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    let path = if display.starts_with("/") { display } else { "$runtime/$display" }
+    let address = unix_address(path)
+    let fd = Sys.socket(1, 1 | CLOEXEC, 0)
+    if fd < 0 || Sys.connect(fd, address.view_of(), address.len().to_u32()) != 0 {
+        fail HostError { what: "cannot reach the Wayland compositor at $path" }
+    }
+    let _ = Sys.signal(13, 1)
+    let w = Window {
+        fd, block: Sys.malloc(MSG_DATA + MSG_ROOM), out: std.bytes.Bytes.new(), out_fds: [], inbox: [],
+        in_fds: std.VecDeque.new<i32>(), roles: [.Free, .Display, .Registry], free_ids: [], bound: [0; 13],
+        surface: 0, toplevel: 0, xdg: 0, viewport: 0, pointer: 0, keyboard: 0, cursor_shape: 0,
+        data_device: 0, primary_device: 0, scale: 1.0, least: (0, 0), logical: (0, 0), pending: (0, 0), configured: false,
+        closed: false, error: "", serial: 0, pointer_x: 0.0, pointer_y: 0.0, wheel: 0.0, wheel_exact: false,
+        xkb: Sys.xkb_context_new(0), keymap: 0, state: 0, compose: 0, repeat_rate: 25, repeat_delay: 400,
+        repeat: .None, offers: [], clip_offer: 0, primary_offer: 0, clip_source: 0, primary_source: 0,
+        clip_text: [], primary_text: [], paste_fd: -1, paste: [], sends: [], inputs: [], entered: 0, pointer_hidden: false,
+        formats: 0, formats_size: 0, gpu: 0, linear: false, dmabuf_version: 0,
+    }
+    w.send(1, 1, [2])
+    w.settle()
+    if w.global(.Compositor) == 0 || w.global(.WmBase) == 0 || w.global(.Shm) == 0
+        || w.global(.Subcompositor) == 0 || w.global(.Viewporter) == 0 {
+        fail HostError { what: "the compositor lacks wl_compositor, wl_subcompositor, wl_shm, wp_viewporter or xdg_wm_base" }
+    }
+    w.surface = w.new_id(.Surface)
+    w.send(w.global(.Compositor), 0, [w.surface])
+    w.xdg = w.new_id(.XdgSurface)
+    w.send(w.global(.WmBase), 2, [w.xdg, w.surface])
+    w.toplevel = w.new_id(.Toplevel)
+    w.send(w.xdg, 1, [w.toplevel])
+    w.send_text(w.toplevel, 3, class)
+    w.set_title(title)
+    w.viewport = w.new_id(.Viewport)
+    w.send(w.global(.Viewporter), 1, [w.viewport, w.surface])
+    if w.global(.FractionManager) != 0 {
+        let fraction = w.new_id(.Fraction)
+        w.send(w.global(.FractionManager), 1, [fraction, w.surface])
+    }
+    if w.global(.DecorationManager) != 0 {
+        let decoration = w.new_id(.Decoration)
+        w.send(w.global(.DecorationManager), 1, [decoration, w.toplevel])
+        w.send(decoration, 1, [2])
+    }
+    if w.global(.Seat) != 0 && w.global(.DataManager) != 0 {
+        w.data_device = w.new_id(.DataDevice)
+        w.send(w.global(.DataManager), 1, [w.data_device, w.global(.Seat)])
+    }
+    if w.global(.Seat) != 0 && w.global(.PrimaryManager) != 0 {
+        w.primary_device = w.new_id(.PrimaryDevice)
+        w.send(w.global(.PrimaryManager), 1, [w.primary_device, w.global(.Seat)])
+    }
+    w.send(w.surface, 6, [])
+    w.configured = false
+    while !w.configured && !w.closed { let _ = w.wait(-1, 0, [-1, -1], .None) }
+    if w.closed { fail HostError { what: w.error.clone() } }
+    w
+}
+
+/// One round trip: everything sent before it has been processed when it returns.
+pub fn Window.settle(mut w: Window) needs { Sys, std.Unsafe } {
+    let done = w.new_id(.SyncDone)
+    w.send(1, 0, [done])
+    w.configured = false
+    while !w.configured && !w.closed { let _ = w.wait(-1, 0, [-1, -1], .None) }
+}

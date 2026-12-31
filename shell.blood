@@ -1,0 +1,114 @@
+/// Runs the shell on a pseudo-terminal using libc directly.
+namespace arteriole
+
+extern service Tty {
+    fn openpt(flags: i32) -> i32 = "posix_openpt"
+    fn grant(fd: i32) -> i32 = "grantpt"
+    fn unlock(fd: i32) -> i32 = "unlockpt"
+    fn name(fd: i32, @ptr mut out: [u8], n: u64) -> i32 = "ptsname_r"
+    fn resize(fd: i32, request: u64, ...size: TtySize) -> i32 = "ioctl"
+    fn chdir(@ptr path: [u8]) -> i32 = "chdir"
+    fn exec(path: u64, argv: u64) -> i32 = "execv"
+    fn setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv"
+    fn symbol(handle: u64, @ptr name: [u8]) -> u64 = "dlsym"
+    fn actions_init(at: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn actions_open(at: u64, fd: i32, @ptr path: [u8], flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen"
+    fn actions_dup(at: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn attr_init(at: u64) -> i32 = "posix_spawnattr_init"
+    fn attr_flags(at: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn attr_default(at: u64, set: u64) -> i32 = "posix_spawnattr_setsigdefault"
+    fn sigfill(set: u64) -> i32 = "sigfillset"
+    fn spawn(mut pid: i32, path: u64, actions: u64, attr: u64, argv: u64, env: u64) -> i32 = "posix_spawnp"
+}
+
+@repr(C) @derive(Copy)
+struct TtySize { rows: u16, cols: u16, w: u16, h: u16 }
+
+const O_RDWR_NOCTTY_NONBLOCK_CLOEXEC: i32 = 0x80902
+const TIOCSWINSZ: u64 = 0x5414
+const VERSION: str = "0.1.0"
+const SETSIGDEF_SETSID: i16 = 0x84
+
+pub fn tty_resize(fd: i32, rows: u64, cols: u64, w: u32, h: u32) needs { Tty } {
+    let _ = Tty.resize(fd, TIOCSWINSZ, TtySize { rows: rows.to_u16(), cols: cols.to_u16(), w: w.to_u16(), h: h.to_u16() })
+}
+
+fn terminated(s: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(s)
+    bytes.push(0)
+    bytes
+}
+
+fn room(argv: [str]) -> u64 {
+    let bytes = argv.len() * 8 + 8
+    for a in argv { bytes += a.len() + 1 }
+    bytes
+}
+
+/// Writes the pointers a C `argv` needs at `pointers`, and its texts behind them.
+fn lay_out(argv: [str], pointers: u64) needs { Sys, std.Unsafe } {
+    let at = pointers + argv.len() * 8 + 8
+    for i in 0..argv.len() {
+        let bytes = terminated(argv[i])
+        let _ = Sys.copy_in(at, bytes, bytes.len())
+        poke<u64>(pointers + i * 8, at)
+        at += bytes.len()
+    }
+    poke<u64>(pointers + argv.len() * 8, 0)
+}
+
+/// Turns this process into `argv`; returns only when it cannot.
+pub fn become(argv: [str]) needs { Tty, Sys, std.Unsafe } {
+    let pointers = Sys.malloc(room(argv))
+    lay_out(argv, pointers)
+    let _ = Tty.exec(peek<u64>(pointers), pointers)
+    Sys.free(pointers)
+}
+
+pub fn enter(dir: str) needs { Tty } fails { HostError } {
+    if Tty.chdir(terminated(dir)) != 0 { fail HostError { what: "cannot enter $dir" } }
+    let _ = Tty.setenv(terminated("PWD"), terminated(dir), 1)
+}
+
+/// Starts `argv` as the leader of a new session, with `tty` as its terminal when it is not empty:
+/// opening it after setsid is what makes it the controlling terminal.
+pub fn launch(argv: [str], tty: [u8]) needs { Tty, Sys, std.Unsafe } fails { HostError } {
+    let block = Sys.malloc(1024 + room(argv))
+    let actions = block
+    let attr = block + 128
+    let signals = block + 640
+    let pointers = block + 1024
+    lay_out(argv, pointers)
+    let _ = Tty.actions_init(actions)
+    if tty.len() > 0 {
+        let _ = Tty.actions_open(actions, 0, tty, 2, 0)
+        let _ = Tty.actions_dup(actions, 0, 1)
+        let _ = Tty.actions_dup(actions, 0, 2)
+    }
+    let _ = Tty.attr_init(attr)
+    let _ = Tty.sigfill(signals)
+    let _ = Tty.attr_default(attr, signals)
+    let _ = Tty.attr_flags(attr, SETSIGDEF_SETSID)
+    let environ = Tty.symbol(0, terminated("environ"))
+    let pid: i32 = 0
+    let status = Tty.spawn(mut pid, peek<u64>(pointers), actions, attr, pointers, peek<u64>(environ))
+    Sys.free(block)
+    if status != 0 { fail HostError { what: "cannot run ${argv[0]}" } }
+}
+
+/// Runs `argv` on a new pseudo-terminal and returns the side arteriole reads.
+pub fn tty_spawn(argv: [str], rows: u64, cols: u64) -> i32 needs { Tty, Sys, std.Unsafe } fails { HostError } {
+    let master = Tty.openpt(O_RDWR_NOCTTY_NONBLOCK_CLOEXEC)
+    let path: Vec<u8> = Vec.filled(128, 0)
+    if master < 0 || Tty.grant(master) != 0 || Tty.unlock(master) != 0 || Tty.name(master, mut path, 128) != 0 {
+        fail HostError { what: "cannot open a pseudo-terminal" }
+    }
+    tty_resize(master, rows, cols, 0, 0)
+    let variables: [(str, str); 4] = [
+        ("TERM", config.TERM), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "arteriole"), ("TERM_PROGRAM_VERSION", VERSION),
+    ]
+    for v in variables { let _ = Tty.setenv(terminated(v.0), terminated(v.1), 1) }
+    for v in config.ENV { let _ = Tty.setenv(terminated(v.0), terminated(v.1), 1) }
+    launch(argv, path)?
+    master
+}

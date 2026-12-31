@@ -1,0 +1,68 @@
+/// Rebuilds arteriole when its `config.blood` changes: the one next to the binary, or for an installed
+/// arteriole `~/.config/arteriole/config.blood`, whose build lives in `~/.cache/arteriole`. The script
+/// compares contents and not times, so a second save during a build is never lost, and several windows
+/// build only once. Only a build that succeeded replaces the binary, so a mistake never leaves you without
+/// one. The profile only tells the compiler which code runs often: without it the binary takes about 1 MB more.
+namespace arteriole
+
+const SAVED: u32 = 0x88
+const BUILD: str = "from=$${3:-config.blood}; mkdir -p \"$$1\" && cd \"$$1\" && exec 9>.build.lock && flock 9 || exit; own=$$3; if [ \"$$own\" ]; then rm -f *.blood; cp -r /usr/share/arteriole/* . || exit; fi; [ \"$$2\" = retry ] && rm -f .config.built; set --; [ -f arteriole.profdata ] && set -- --pgo use=arteriole.profdata; until cmp -s \"$$from\" .config.built; do cp \"$$from\" .config.built; [ \"$$own\" ] && cp .config.built config.blood; if blood build --release \"$$@\" -o .arteriole.new >build.log 2>&1; then mv .arteriole.new arteriole; continue; fi; cmp -s \"$$from\" .config.built || continue; command -v notify-send >/dev/null && notify-send 'arteriole: config.blood' \"$$(head -c 500 build.log)\"; exit; done"
+
+pub struct Rebuild { pub fd: i32, exe: str, dir: str, config: str, own: bool, tried: i64 }
+
+fn parent(path: str) -> str { path[0..std.bytes.rfind_byte(std.bytes.of_str(path), '/') ?? 0].clone() }
+
+pub fn Rebuild.find() -> Rebuild needs { std.sys.Fs, std.sys.Env, Sys } {
+    let link: Vec<u8> = Vec.filled(4096, 0)
+    let n = std.num.max(Sys.read_link(terminated("/proc/self/exe"), mut link, 4096), 0).to_u64()
+    let exe = std.bytes.to_str(link.view_of()[0..n]) ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cache = "${std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"}/arteriole"
+    let r = Rebuild { fd: -1, dir: parent(exe), exe, config: "", own: false, tried: 0 }
+    r.config = "${r.dir}/config.blood"
+    if r.dir == cache || modified(r.config) == 0 {
+        r.own = true
+        r.dir = move cache
+        r.config = "${std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"}/arteriole/config.blood"
+    }
+    r.tried = modified(r.config)
+    r
+}
+
+/// Runs your own build instead of the installed one, unless an upgrade is newer.
+pub fn Rebuild.defer_to_own(r: Rebuild, args: [str]) needs { std.sys.Fs, Tty, Sys, std.Unsafe } {
+    let own = "${r.dir}/arteriole"
+    if !r.own || own == r.exe || r.tried == 0 || modified(own) <= modified(r.exe) { return }
+    let argv: Vec<str> = [move own]
+    for a in args { argv.push(a.clone()) }
+    become(argv)
+}
+
+pub fn Rebuild.watch(mut r: Rebuild) needs { std.sys.Fs, std.sys.Stdio, Tty, Sys, std.Unsafe } {
+    if r.tried == 0 { return }
+    r.fd = Sys.inotify_init(O_NONBLOCK_CLOEXEC)
+    let _ = Sys.inotify_watch(r.fd, terminated(parent(r.config)), SAVED)
+    if std.num.max(r.tried, modified(r.exe)) > modified("${r.dir}/arteriole") { r.build("retry") }
+}
+
+fn modified(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+fn Rebuild.check(mut r: Rebuild) needs { std.sys.Fs, std.sys.Stdio, Tty, Sys, std.Unsafe } {
+    let saved = modified(r.config)
+    if saved == r.tried { return }
+    r.tried = saved
+    r.build("")
+}
+
+fn Rebuild.build(r: Rebuild, mode: str) needs { std.sys.Stdio, Tty, Sys, std.Unsafe } {
+    run_aside(["sh", "-c", BUILD, "sh", r.dir.clone(), mode.clone(), if r.own { r.config.clone() } else { "" }])
+}
+
+/// Call it when `fd` is readable.
+pub fn Rebuild.on_change(mut r: Rebuild) needs { std.sys.Fs, std.sys.Stdio, Tty, Sys, std.Unsafe } {
+    let events: Vec<u8> = Vec.filled(4096, 0)
+    while Sys.read(r.fd, mut events, 4096) > 0 {}
+    r.check()
+}

@@ -1,0 +1,567 @@
+/// GPU painter: a compute shader writes the changed rows into a linear buffer that the compositor
+/// shows without copies. Uses only Vulkan 1.1 plus dma-buf export, and loads the driver at run time.
+namespace arteriole
+
+extern service Vk {
+    fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, @ptr name: [u8]) -> u64 = "dlsym"
+    fn trim(keep: u64) -> i32 = "malloc_trim"
+    fn zero(at: u64, byte: i32, n: u64) -> u64 = "memset"
+    @indirect fn proc(fp: u64, owner: u64, @ptr name: [u8]) -> u64
+    @indirect fn create(fp: u64, owner: u64, info: u64, allocator: u64, mut out: u64) -> i32
+    @indirect fn create_instance(fp: u64, info: u64, allocator: u64, mut out: u64) -> i32
+    @indirect fn create_pipeline(fp: u64, device: u64, cache: u64, n: u32, info: u64, allocator: u64, mut out: u64) -> i32
+    @indirect fn destroy(fp: u64, owner: u64, object: u64, allocator: u64)
+    @indirect fn list(fp: u64, owner: u64, mut n: u32, out: u64) -> i32
+    @indirect fn list_layer(fp: u64, owner: u64, layer: u64, mut n: u32, out: u64) -> i32
+    @indirect fn describe(fp: u64, owner: u64, out: u64)
+    @indirect fn describe_of(fp: u64, owner: u64, of: u64, out: u64)
+    @indirect fn queue(fp: u64, device: u64, family: u32, index: u32, mut out: u64)
+    @indirect fn allocate(fp: u64, device: u64, info: u64, mut out: u64) -> i32
+    @indirect fn export_fd(fp: u64, device: u64, info: u64, mut out: i32) -> i32
+    @indirect fn bind(fp: u64, device: u64, buffer: u64, memory: u64, offset: u64) -> i32
+    @indirect fn map(fp: u64, device: u64, memory: u64, offset: u64, size: u64, flags: u32, mut out: u64) -> i32
+    @indirect fn update_sets(fp: u64, device: u64, n: u32, writes: u64, copies: u32, none: u64)
+    @indirect fn begin(fp: u64, commands: u64, info: u64) -> i32
+    @indirect fn end(fp: u64, commands: u64) -> i32
+    @indirect fn cmd_pipeline(fp: u64, commands: u64, point: u32, pipeline: u64)
+    @indirect fn cmd_sets(fp: u64, commands: u64, point: u32, layout: u64, first: u32, n: u32, sets: u64, offsets: u32, none: u64)
+    @indirect fn cmd_push(fp: u64, commands: u64, layout: u64, stages: u32, offset: u32, size: u32, @ptr words: [u32])
+    @indirect fn cmd_dispatch(fp: u64, commands: u64, x: u32, y: u32, z: u32)
+    @indirect fn cmd_fill(fp: u64, commands: u64, buffer: u64, offset: u64, size: u64, word: u32)
+    @indirect fn cmd_barrier(fp: u64, commands: u64, from: u32, to: u32, flags: u32, n: u32, memory: u64, buffers: u32, buffer: u64, images: u32, image: u64)
+    @indirect fn submit(fp: u64, queue: u64, n: u32, info: u64, fence: u64) -> i32
+    @indirect fn wait(fp: u64, device: u64, n: u32, fences: u64, all: u32, timeout: u64) -> i32
+    @indirect fn reset_pool(fp: u64, device: u64, pool: u64, flags: u32) -> i32
+    @indirect fn reset(fp: u64, device: u64, n: u32, fences: u64) -> i32
+}
+
+@repr(C) @derive(Copy)
+struct AppInfo { kind: u32, next: u64, name: u64, version: u32, engine: u64, engine_version: u32, api: u32 }
+@repr(C) @derive(Copy)
+struct InstanceInfo { kind: u32, next: u64, flags: u32, app: u64, layers: u32, layer: u64, extensions: u32, extension: u64 }
+@repr(C) @derive(Copy)
+struct QueueInfo { kind: u32, next: u64, flags: u32, family: u32, count: u32, priorities: u64 }
+@repr(C) @derive(Copy)
+struct DeviceInfo { kind: u32, next: u64, flags: u32, queues: u32, queue: u64, layers: u32, layer: u64, extensions: u32, extension: u64, features: u64 }
+@repr(C) @derive(Copy)
+struct ShaderInfo { kind: u32, next: u64, flags: u32, size: u64, code: u64 }
+@repr(C) @derive(Copy)
+struct SlotInfo { binding: u32, kind: u32, count: u32, stages: u32, samplers: u64 }
+@repr(C) @derive(Copy)
+struct SetLayoutInfo { kind: u32, next: u64, flags: u32, count: u32, slots: u64 }
+@repr(C) @derive(Copy)
+struct PushRange { stages: u32, offset: u32, size: u32 }
+@repr(C) @derive(Copy)
+struct LayoutInfo { kind: u32, next: u64, flags: u32, sets: u32, set: u64, ranges: u32, range: u64 }
+@repr(C) @derive(Copy)
+struct StageInfo { kind: u32, next: u64, flags: u32, stage: u32, module: u64, entry: u64, constants: u64 }
+@repr(C) @derive(Copy)
+struct PipelineInfo { kind: u32, next: u64, flags: u32, stage: StageInfo, layout: u64, base: u64, base_index: i32 }
+@repr(C) @derive(Copy)
+struct PoolSize { kind: u32, count: u32 }
+@repr(C) @derive(Copy)
+struct PoolInfo { kind: u32, next: u64, flags: u32, sets: u32, count: u32, sizes: u64 }
+@repr(C) @derive(Copy)
+struct SetInfo { kind: u32, next: u64, pool: u64, count: u32, layouts: u64 }
+@repr(C) @derive(Copy)
+struct CommandPoolInfo { kind: u32, next: u64, flags: u32, family: u32 }
+@repr(C) @derive(Copy)
+struct CommandInfo { kind: u32, next: u64, pool: u64, level: u32, count: u32 }
+@repr(C) @derive(Copy)
+struct Header { kind: u32, next: u64, a: u32, b: u32 }
+@repr(C) @derive(Copy)
+struct BufferInfo { kind: u32, next: u64, flags: u32, size: u64, usage: u32, sharing: u32, families: u32, family: u64 }
+@repr(C) @derive(Copy)
+struct MemoryInfo { kind: u32, next: u64, size: u64, index: u32 }
+@repr(C) @derive(Copy)
+struct DedicatedInfo { kind: u32, next: u64, image: u64, buffer: u64 }
+@repr(C) @derive(Copy)
+struct FdInfo { kind: u32, next: u64, memory: u64, handle: u32 }
+@repr(C) @derive(Copy)
+struct Needs { size: u64, alignment: u64, types: u32 }
+@repr(C) @derive(Copy)
+struct Range { buffer: u64, offset: u64, size: u64 }
+@repr(C) @derive(Copy)
+struct WriteInfo { kind: u32, next: u64, set: u64, binding: u32, element: u32, count: u32, slot: u32, image: u64, range: u64, texel: u64 }
+@repr(C) @derive(Copy)
+struct Barrier { kind: u32, next: u64, from: u32, to: u32, from_family: u32, to_family: u32, buffer: u64, offset: u64, size: u64 }
+@repr(C) @derive(Copy)
+struct SubmitInfo { kind: u32, next: u64, waits: u32, wait: u64, stages: u64, count: u32, commands: u64, signals: u32, signal: u64 }
+
+const VULKAN_1_1: u32 = 0x40_1000
+const DMA_BUF: u32 = 0x200
+const COMPUTE: u32 = 1
+const COMPUTE_STAGE: u32 = 0x20
+const STORAGE_BUFFER: u32 = 7
+const STORAGE_USAGE: u32 = 0x22
+const FAMILY_EXTERNAL: u32 = 0xFFFF_FFFE
+const WHOLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const DEVICE_LOCAL: u32 = 1
+const HOST_COHERENT: u32 = 6
+const STAGE_SIZE: u64 = 1 << 18
+const STRIDE_ALIGN: u64 = 256
+const GROUP_W: u64 = 16
+const GROUP_H: u64 = 8
+const FENCE_LIMIT_NS: u64 = 2_000_000_000
+const DEVICE_EXTENSIONS: [str; 2] = ["VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"]
+const DRM_EXTENSION: str = "VK_EXT_physical_device_drm"
+
+/// Pinned scratch memory for the structures Vulkan reads through pointers.
+struct Stage { base: u64, used: u64 }
+
+fn Stage.room(mut s: Stage, bytes: u64) -> u64 {
+    let at = s.base + s.used
+    s.used += (bytes + 15) / 16 * 16
+    assert s.used <= STAGE_SIZE
+    at
+}
+
+fn Stage.put<T: std.Copy>(mut s: Stage, move value: T) -> u64 needs { std.Unsafe } {
+    let at = s.room(std.mem.size_of<T>())
+    poke<T>(at, move value)
+    at
+}
+
+fn Stage.text(mut s: Stage, value: str) -> u64 needs { Sys } {
+    let bytes = terminated(value)
+    let at = s.room(bytes.len())
+    let _ = Sys.copy_in(at, bytes, bytes.len())
+    at
+}
+
+@derive(Copy)
+struct Block { buffer: u64, memory: u64, at: u64, size: u64 }
+
+@derive(Copy)
+struct Target { id: u32, block: Block, set: u64, busy: bool, fresh: bool }
+
+@derive(Copy)
+struct Procs {
+    create_buffer: u64, destroy_buffer: u64, buffer_needs: u64, allocate: u64, free: u64, bind: u64, map: u64, export_fd: u64,
+    create_sets: u64, update_sets: u64, reset_pool: u64, begin: u64, end: u64, pipeline: u64, sets: u64, push: u64, dispatch: u64, fill: u64,
+    barrier: u64, submit: u64, wait: u64, reset: u64,
+}
+
+pub struct Gpu {
+    stage: Stage
+    procs: Procs
+    device: u64
+    queue: u64
+    family: u32
+    memory_types: Vec<u32>
+    set_layout: u64
+    layout: u64
+    cells_pipeline: u64
+    image_pipeline: u64
+    pool: u64
+    commands: u64
+    fence: u64
+    cells: Block
+    atlas: Block
+    pictures: Block
+    bases: Vec<u64>
+    targets: Vec<Target>
+    stale: Vec<Vec<bool>>
+    bg: u32
+    width: u64
+    height: u64
+    stride: u64
+}
+
+@derive(Copy)
+struct Lookup { get: u64, owner: u64 }
+
+fn Lookup.proc(l: Lookup, name: str) -> u64 needs { Vk } { Vk.proc(l.get, l.owner, terminated(name)) }
+
+fn ok(status: i32, what: str) fails { HostError } { if status != 0 { fail HostError { what: "$what failed with status $status" } } }
+
+/// Finds the compositor's GPU among the Vulkan devices; software drivers are left to `Painter`.
+fn pick_device(mut s: Stage, get: u64, instance: u64, wanted: u64) -> Option<u64> needs { Vk, Sys, std.Unsafe } {
+    let of = Lookup { get, owner: instance }
+    let at = s.room(64 * 8)
+    let count: u32 = 64
+    if Vk.list(of.proc("vkEnumeratePhysicalDevices"), instance, mut count, at) < 0 { return .None }
+    let major = ((wanted >> 8) & 0xFFF) | ((wanted >> 32) & 0xFFFF_F000)
+    let minor = (wanted & 0xFF) | ((wanted >> 12) & 0xFFFF_FF00)
+    for i in 0..count.to_u64() {
+        let gpu = peek<u64>(at + i * 8)
+        let names = device_extensions(of.proc("vkEnumerateDeviceExtensionProperties"), gpu)
+        if !names.contains(DEVICE_EXTENSIONS[0]) || !names.contains(DEVICE_EXTENSIONS[1]) { continue }
+        let drm = s.room(64)
+        let props = s.room(1024)
+        let _ = Vk.zero(drm, 0, 64)
+        let _ = Vk.zero(props, 0, 1024)
+        poke<u32>(drm, 1000353000)
+        poke<u32>(props, 1000059001)
+        let known = names.contains(DRM_EXTENSION)
+        if known { poke<u64>(props + 8, drm) }
+        Vk.describe(of.proc("vkGetPhysicalDeviceProperties2"), gpu, props)
+        if peek<u32>(props + 16) < VULKAN_1_1 || peek<u32>(props + 32) == 4 { continue }
+        let primary = peek<u64>(drm + 24) == major && peek<u64>(drm + 32) == minor
+        let render = peek<u64>(drm + 40) == major && peek<u64>(drm + 48) == minor
+        if primary || render || (!known && count == 1) { return .Some(gpu) }
+    }
+    .None
+}
+
+fn device_extensions(list: u64, gpu: u64) -> Vec<str> needs { Vk, Sys, std.Unsafe } {
+    let names: Vec<str> = []
+    let count: u32 = 0
+    let _ = Vk.list_layer(list, gpu, 0, mut count, 0)
+    let at = Sys.malloc(count.to_u64() * 260 + 1)
+    let _ = Vk.list_layer(list, gpu, 0, mut count, at)
+    let name: Vec<u8> = Vec.filled(256, 0)
+    for i in 0..count.to_u64() {
+        let _ = Sys.copy_out(mut name, at + i * 260, 256)
+        let end = name.index_of(0) ?? 255
+        names.push(std.bytes.to_str(name.view_of()[0..end]) ?? "")
+    }
+    Sys.free(at)
+    names
+}
+
+pub fn Gpu.open(mut w: Window) -> Gpu needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    let .Some(wanted) = w.gpu_device() else { fail HostError { what: "the compositor takes no linear dma-buf" } }
+    let library = Vk.dlopen(terminated("libvulkan.so.1"), 2)
+    if library == 0 { fail HostError { what: "libvulkan.so.1 is not installed" } }
+    let get = Vk.dlsym(library, terminated("vkGetInstanceProcAddr"))
+    let s = Stage { base: Sys.malloc(STAGE_SIZE), used: 0 }
+    let app = s.put(AppInfo { kind: 0, next: 0, name: 0, version: 0, engine: 0, engine_version: 0, api: VULKAN_1_1 })
+    let instance: u64 = 0
+    let instance_info = s.put(InstanceInfo { kind: 1, next: 0, flags: 0, app, layers: 0, layer: 0, extensions: 0, extension: 0 })
+    ok(Vk.create_instance(Vk.proc(get, 0, terminated("vkCreateInstance")), instance_info, 0, mut instance), "vkCreateInstance")?
+    let .Some(gpu) = pick_device(mut s, get, instance, wanted) else {
+        fail HostError { what: "no Vulkan 1.1 driver with dma-buf export for the compositor's GPU" }
+    }
+    let of_instance = Lookup { get, owner: instance }
+
+    let families = s.room(24 * 16)
+    let family_count: u32 = 16
+    let _ = Vk.list(of_instance.proc("vkGetPhysicalDeviceQueueFamilyProperties"), gpu, mut family_count, families)
+    let family: u32 = 0
+    while family < family_count && peek<u32>(families + family.to_u64() * 24) & 2 == 0 { family += 1 }
+    if family == family_count { fail HostError { what: "the GPU has no compute queue" } }
+
+    let memory = s.room(520)
+    Vk.describe(of_instance.proc("vkGetPhysicalDeviceMemoryProperties"), gpu, memory)
+    let memory_types: Vec<u32> = []
+    for i in 0..peek<u32>(memory).to_u64() { memory_types.push(peek<u32>(memory + 4 + i * 8)) }
+
+    let priority = s.put<f32>(1.0)
+    let queue_info = s.put(QueueInfo { kind: 2, next: 0, flags: 0, family, count: 1, priorities: priority })
+    let first_name = s.text(DEVICE_EXTENSIONS[0])
+    let second_name = s.text(DEVICE_EXTENSIONS[1])
+    let extension = s.room(16)
+    poke<u64>(extension, first_name)
+    poke<u64>(extension + 8, second_name)
+    let device_info = s.put(DeviceInfo {
+        kind: 3, next: 0, flags: 0, queues: 1, queue: queue_info, layers: 0, layer: 0, extensions: 2, extension, features: 0,
+    })
+    let device: u64 = 0
+    ok(Vk.create(of_instance.proc("vkCreateDevice"), gpu, device_info, 0, mut device), "vkCreateDevice")?
+    let device_proc = of_instance.proc("vkGetDeviceProcAddr")
+    let of = Lookup { get: device_proc, owner: device }
+    let queue: u64 = 0
+    Vk.queue(of.proc("vkGetDeviceQueue"), device, family, 0, mut queue)
+
+    let slots = s.room(24 * 4)
+    for i in 0..4u64 {
+        poke<SlotInfo>(slots + i * 24, SlotInfo { binding: i.to_u32(), kind: STORAGE_BUFFER, count: 1, stages: COMPUTE_STAGE, samplers: 0 })
+    }
+    let set_layout: u64 = 0
+    let set_info = s.put(SetLayoutInfo { kind: 32, next: 0, flags: 0, count: 4, slots })
+    ok(Vk.create(of.proc("vkCreateDescriptorSetLayout"), device, set_info, 0, mut set_layout), "vkCreateDescriptorSetLayout")?
+    let layout: u64 = 0
+    let set_at = s.put(set_layout)
+    let range = s.put(PushRange { stages: COMPUTE_STAGE, offset: 0, size: 128 })
+    let layout_info = s.put(LayoutInfo { kind: 30, next: 0, flags: 0, sets: 1, set: set_at, ranges: 1, range })
+    ok(Vk.create(of.proc("vkCreatePipelineLayout"), device, layout_info, 0, mut layout), "vkCreatePipelineLayout")?
+
+    let entry = s.text("main")
+    let cells_pipeline = pipeline_of(mut s, of, layout, entry, CELLS_SPIRV)?
+    let image_pipeline = pipeline_of(mut s, of, layout, entry, IMAGE_SPIRV)?
+
+    let sizes = s.put(PoolSize { kind: STORAGE_BUFFER, count: 8 })
+    let pool_info = s.put(PoolInfo { kind: 33, next: 0, flags: 0, sets: 2, count: 1, sizes })
+    let pool: u64 = 0
+    ok(Vk.create(of.proc("vkCreateDescriptorPool"), device, pool_info, 0, mut pool), "vkCreateDescriptorPool")?
+    let command_pool_info = s.put(CommandPoolInfo { kind: 39, next: 0, flags: 2, family })
+    let command_pool: u64 = 0
+    ok(Vk.create(of.proc("vkCreateCommandPool"), device, command_pool_info, 0, mut command_pool), "vkCreateCommandPool")?
+    let command_info = s.put(CommandInfo { kind: 40, next: 0, pool: command_pool, level: 0, count: 1 })
+    let commands: u64 = 0
+    ok(Vk.allocate(of.proc("vkAllocateCommandBuffers"), device, command_info, mut commands), "vkAllocateCommandBuffers")?
+    let fence: u64 = 0
+    let fence_info = s.put(Header { kind: 8, next: 0, a: 0, b: 0 })
+    ok(Vk.create(of.proc("vkCreateFence"), device, fence_info, 0, mut fence), "vkCreateFence")?
+
+    let _ = Vk.trim(0)
+    let none = Block { buffer: 0, memory: 0, at: 0, size: 0 }
+    Gpu {
+        stage: move s, device, queue, family, memory_types, set_layout, layout, cells_pipeline, image_pipeline, pool, commands, fence,
+        cells: none, atlas: none, pictures: none, bases: [], targets: [], stale: [], bg: 0, width: 0, height: 0, stride: 0,
+        procs: Procs {
+            create_buffer: of.proc("vkCreateBuffer"), destroy_buffer: of.proc("vkDestroyBuffer"),
+            buffer_needs: of.proc("vkGetBufferMemoryRequirements"), allocate: of.proc("vkAllocateMemory"), free: of.proc("vkFreeMemory"),
+            bind: of.proc("vkBindBufferMemory"), map: of.proc("vkMapMemory"), export_fd: of.proc("vkGetMemoryFdKHR"),
+            create_sets: of.proc("vkAllocateDescriptorSets"), update_sets: of.proc("vkUpdateDescriptorSets"),
+            reset_pool: of.proc("vkResetDescriptorPool"), begin: of.proc("vkBeginCommandBuffer"), end: of.proc("vkEndCommandBuffer"),
+            pipeline: of.proc("vkCmdBindPipeline"), sets: of.proc("vkCmdBindDescriptorSets"), push: of.proc("vkCmdPushConstants"),
+            dispatch: of.proc("vkCmdDispatch"), fill: of.proc("vkCmdFillBuffer"), barrier: of.proc("vkCmdPipelineBarrier"),
+            submit: of.proc("vkQueueSubmit"), wait: of.proc("vkWaitForFences"), reset: of.proc("vkResetFences"),
+        },
+    }
+}
+
+fn pipeline_of(mut s: Stage, of: Lookup, layout: u64, entry: u64, words: [u32]) -> u64 needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    let device = of.owner
+    let code = s.room(words.len() * 4)
+    let _ = Sys.copy_words(code, words, words.len() * 4)
+    let shader_info = s.put(ShaderInfo { kind: 16, next: 0, flags: 0, size: words.len() * 4, code })
+    let module: u64 = 0
+    ok(Vk.create(of.proc("vkCreateShaderModule"), device, shader_info, 0, mut module), "vkCreateShaderModule")?
+    let stage = StageInfo { kind: 18, next: 0, flags: 0, stage: COMPUTE_STAGE, module, entry, constants: 0 }
+    let info = s.put(PipelineInfo { kind: 29, next: 0, flags: 0, stage, layout, base: 0, base_index: -1 })
+    let pipeline: u64 = 0
+    ok(Vk.create_pipeline(of.proc("vkCreateComputePipelines"), device, 0, 1, info, 0, mut pipeline), "vkCreateComputePipelines")?
+    Vk.destroy(of.proc("vkDestroyShaderModule"), device, module, 0)
+    pipeline
+}
+
+/// Picks the first allowed memory type with the wanted properties, best choice first.
+fn Gpu.memory_type(g: Gpu, allowed: u32, wishes: [u32]) -> Option<u32> {
+    for wish in wishes {
+        for i in 0..g.memory_types.len() {
+            if (allowed >> i.to_u32()) & 1 == 1 && g.memory_types[i] & wish == wish { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+fn Gpu.block(mut g: Gpu, size: u64, shared: bool) -> Block needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    let s = Stage { base: g.stage.base, used: 0 }
+    let external = if shared { s.put(Header { kind: 1000072000, next: 0, a: DMA_BUF, b: 0 }) } else { 0 }
+    let info = s.put(BufferInfo { kind: 12, next: external, flags: 0, size, usage: STORAGE_USAGE, sharing: 0, families: 0, family: 0 })
+    let b = Block { buffer: 0, memory: 0, at: 0, size }
+    ok(Vk.create(g.procs.create_buffer, g.device, info, 0, mut b.buffer), "vkCreateBuffer")?
+    let needs_at = s.room(24)
+    Vk.describe_of(g.procs.buffer_needs, g.device, b.buffer, needs_at)
+    let wanted = peek<Needs>(needs_at)
+    let wishes: Vec<u32> = if shared { [DEVICE_LOCAL, 0] } else { [DEVICE_LOCAL | HOST_COHERENT, HOST_COHERENT] }
+    let .Some(index) = g.memory_type(wanted.types, wishes) else { fail HostError { what: "the GPU has no suitable memory" } }
+    let dedicated = if shared { s.put(DedicatedInfo { kind: 1000127001, next: 0, image: 0, buffer: b.buffer }) } else { 0 }
+    let export = if shared { s.put(Header { kind: 1000072002, next: dedicated, a: DMA_BUF, b: 0 }) } else { 0 }
+    let memory = s.put(MemoryInfo { kind: 5, next: export, size: wanted.size, index })
+    ok(Vk.create(g.procs.allocate, g.device, memory, 0, mut b.memory), "vkAllocateMemory")?
+    ok(Vk.bind(g.procs.bind, g.device, b.buffer, b.memory, 0), "vkBindBufferMemory")?
+    if !shared { ok(Vk.map(g.procs.map, g.device, b.memory, 0, WHOLE, 0, mut b.at), "vkMapMemory")? }
+    b
+}
+
+fn Gpu.drop_block(g: Gpu, b: Block) needs { Vk } {
+    if b.buffer == 0 { return }
+    Vk.destroy(g.procs.destroy_buffer, g.device, b.buffer, 0)
+    Vk.destroy(g.procs.free, g.device, b.memory, 0)
+}
+
+pub fn Gpu.resize(mut g: Gpu, mut w: Window) needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    let size = w.pixels()
+    if g.width == size.0.to_u64() && g.height == size.1.to_u64() { return }
+    for t in g.targets {
+        w.send(t.id, 0, [])
+        g.drop_block(t.block)
+    }
+    g.targets = []
+    g.stale = []
+    g.width = size.0.to_u64()
+    g.height = size.1.to_u64()
+    g.stride = (g.width * 4 + STRIDE_ALIGN - 1) / STRIDE_ALIGN * STRIDE_ALIGN
+    for _ in 0..2u64 {
+        let block = g.block(g.stride * g.height, true)?
+        let s = Stage { base: g.stage.base, used: 0 }
+        let info = s.put(FdInfo { kind: 1000074002, next: 0, memory: block.memory, handle: DMA_BUF })
+        let fd: i32 = -1
+        ok(Vk.export_fd(g.procs.export_fd, g.device, info, mut fd), "vkGetMemoryFdKHR")?
+        let id = w.dmabuf(fd, size.0, size.1, g.stride.to_u32())
+        g.targets.push(Target { id, block, set: 0, busy: false, fresh: true })
+        g.stale.push([])
+    }
+    g.connect()?
+}
+
+/// Points both descriptor sets at the current buffers.
+fn Gpu.connect(mut g: Gpu) needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    if g.cells.buffer == 0 || g.atlas.buffer == 0 || g.pictures.buffer == 0 { return }
+    ok(Vk.reset_pool(g.procs.reset_pool, g.device, g.pool, 0), "vkResetDescriptorPool")?
+    for i in 0..g.targets.len() {
+        let s = Stage { base: g.stage.base, used: 0 }
+        let layouts = s.put(g.set_layout)
+        let info = s.put(SetInfo { kind: 34, next: 0, pool: g.pool, count: 1, layouts })
+        let set: u64 = 0
+        ok(Vk.allocate(g.procs.create_sets, g.device, info, mut set), "vkAllocateDescriptorSets")?
+        let ranges = s.room(24 * 4)
+        let writes = s.room(64 * 4)
+        let buffers: [u64; 4] = [g.cells.buffer, g.atlas.buffer, g.targets[i].block.buffer, g.pictures.buffer]
+        for b in 0..4u64 {
+            poke<Range>(ranges + b * 24, Range { buffer: buffers[b], offset: 0, size: WHOLE })
+            poke<WriteInfo>(writes + b * 64, WriteInfo {
+                kind: 35, next: 0, set, binding: b.to_u32(), element: 0, count: 1, slot: STORAGE_BUFFER,
+                image: 0, range: ranges + b * 24, texel: 0,
+            })
+        }
+        Vk.update_sets(g.procs.update_sets, g.device, 4, writes, 0, 0)
+        g.targets[i].set = set
+    }
+}
+
+pub fn Gpu.released(mut g: Gpu, id: u32) { for t in mut g.targets { if t.id == id { t.busy = false } } }
+
+/// Packs the visible pictures into one buffer.
+fn Gpu.upload_pictures(mut g: Gpu, mut images: Images, term: vt.Terminal) needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    let words: u64 = 0
+    g.bases = []
+    for i in 0..images.pictures.len() {
+        images.fetch(term, i)
+        g.bases.push(words)
+        words += images.pictures[i].pixels.len()
+    }
+    g.drop_block(g.pictures)
+    g.pictures = g.block(std.num.max(words, 4) * 4, false)?
+    for i in 0..images.pictures.len() {
+        let pixels = images.pictures[i].pixels.len()
+        if pixels > 0 { let _ = Sys.copy_words(g.pictures.at + g.bases[i] * 4, images.pictures[i].pixels, pixels * 4) }
+    }
+    images.rest()
+    g.connect()?
+}
+
+fn Gpu.dispatch_sprites(g: Gpu, mut s: Stage, images: Images, grid: Grid, under: bool, size: CellSize, first: u64, last: u64, between: Barrier) needs { Vk, std.Unsafe } {
+    for sprite in images.sprites {
+        let top = std.num.max(sprite.top, first * size.h)
+        let bottom = std.num.min(sprite.bottom, last * size.h)
+        if (sprite.z < 0) != under || top >= bottom || images.pictures[sprite.picture].broken { continue }
+        let wide = sprite.right - sprite.left
+        let push: Vec<u32> = [
+            (grid.left + sprite.left).to_u32(), (grid.top + top).to_u32(), wide.to_u32(), (bottom - top).to_u32(),
+            (sprite.left.to_i64() - sprite.x).to_u32(), (top.to_i64() - sprite.y).to_u32(), sprite.look.wide.to_u32(),
+            g.bases[sprite.picture].to_u32(), (g.stride / 4).to_u32(),
+        ]
+        g.barrier(mut s, 0x800, 0x800, between)
+        Vk.cmd_pipeline(g.procs.pipeline, g.commands, COMPUTE, g.image_pipeline)
+        Vk.cmd_push(g.procs.push, g.commands, g.layout, COMPUTE_STAGE, 0, push.len().to_u32() * 4, push)
+        Vk.cmd_dispatch(g.procs.dispatch, g.commands, ((wide + GROUP_W - 1) / GROUP_W).to_u32(), ((bottom - top + GROUP_H - 1) / GROUP_H).to_u32(), 1)
+    }
+}
+
+fn Gpu.upload(mut g: Gpu, grid: Grid, mut glyphs: Glyphs) needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    let cells = grid.cells.len() * 16
+    let atlas = glyphs.atlas.len() * 4
+    if g.cells.size != cells || g.atlas.size < atlas {
+        if g.cells.size != cells {
+            g.drop_block(g.cells)
+            g.cells = g.block(cells, false)?
+        }
+        if g.atlas.size < atlas {
+            let room = std.num.max(atlas, g.atlas.size * 2)
+            g.drop_block(g.atlas)
+            g.atlas = g.block(room, false)?
+            glyphs.changed.clear()
+            let _ = Sys.copy_words(g.atlas.at, glyphs.atlas, atlas)
+        }
+        g.connect()?
+    }
+    let words = glyphs.size.w * glyphs.size.h
+    for slot in glyphs.changed {
+        let first = slot.to_u64() * words
+        let _ = Sys.copy_words(g.atlas.at + first * 4, glyphs.atlas.view_of()[first..first + words], words * 4)
+    }
+    for row in 0..grid.rows {
+        if !grid.dirty[grid.slot(row)] { continue }
+        let first = grid.slot(row) * grid.cols
+        let _ = Sys.copy_cells(g.cells.at + first * 16, grid.cells.view_of()[first..first + grid.cols], grid.cols * 16)
+    }
+}
+
+fn Gpu.barrier(g: Gpu, mut s: Stage, from_stage: u32, to_stage: u32, b: Barrier) needs { Vk, std.Unsafe } {
+    let at = s.put(b)
+    Vk.cmd_barrier(g.procs.barrier, g.commands, from_stage, to_stage, 0, 0, 0, 1, at, 0, 0)
+}
+
+/// Recomputes the rows that changed since the free buffer was last shown. Returns false when the
+/// compositor still holds both buffers.
+pub fn Gpu.draw(mut g: Gpu, mut w: Window, grid: Grid, mut glyphs: Glyphs, mut images: Images, term: vt.Terminal, o: Overlay) -> bool needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    let pick: u64 = if !g.targets[0].busy { 0 } else if !g.targets[1].busy { 1 } else { return false }
+    if g.bg != grid.bg {
+        for t in mut g.targets { t.fresh = true }
+        g.bg = grid.bg
+    }
+    g.upload(grid, mut glyphs)?
+    if images.changed || g.pictures.buffer == 0 { g.upload_pictures(mut images, term)? }
+    let t = g.targets[pick]
+    let size = glyphs.size
+    if t.fresh { g.stale[pick] = Vec.filled(grid.rows, true) }
+    let s = Stage { base: g.stage.base, used: 0 }
+    let p = g.procs
+    let begin = s.put(Header { kind: 42, next: 0, a: 1, b: 0 })
+    ok(Vk.begin(p.begin, g.commands, begin), "vkBeginCommandBuffer")?
+    let shared = Barrier {
+        kind: 44, next: 0, from: 0, to: 0x1840, from_family: FAMILY_EXTERNAL, to_family: g.family,
+        buffer: t.block.buffer, offset: 0, size: WHOLE,
+    }
+    if t.fresh {
+        Vk.cmd_fill(p.fill, g.commands, t.block.buffer, 0, WHOLE, grid.bg)
+        g.barrier(mut s, 0x1000, 0x800, Barrier { from: 0x1000, to: 0x60, from_family: g.family, ..shared })
+    } else {
+        g.barrier(mut s, 1, 0x800, Barrier { to: 0x60, ..shared })
+    }
+    let between = Barrier { from: 0x40, to: 0x60, from_family: g.family, ..shared }
+    let set = s.put(t.set)
+    Vk.cmd_sets(p.sets, g.commands, COMPUTE, g.layout, 0, 1, set, 0, 0)
+    let push: Vec<u32> = [
+        size.w.to_u32(), size.h.to_u32(), grid.cols.to_u32(), grid.rows.to_u32(), grid.left.to_u32(), grid.top.to_u32(),
+        (g.stride / 4).to_u32(), grid.base.to_u32(), 0, 0, 0, grid.bg,
+        o.cursor_col.to_u32(), o.cursor_row.to_u32(), o.cursor_shape, grid.cursor,
+        if o.selected { o.sel_first.to_u32() } else { 1 }, if o.selected { o.sel_last.to_u32() } else { 0 },
+        grid.selection, grid.selected_text, size.underline_y.to_u32(), size.strike_y.to_u32(), size.thick.to_u32(),
+    ]
+    let across = ((grid.cols * size.w + GROUP_W - 1) / GROUP_W).to_u32()
+    let row: u64 = 0
+    while row < grid.rows {
+        let end = row
+        while end < grid.rows && (grid.dirty[grid.slot(end)] || g.stale[pick][end]) { end += 1 }
+        if end > row {
+            push[8] = row.to_u32()
+            push[9] = end.to_u32()
+            let down = (((end - row) * size.h + GROUP_H - 1) / GROUP_H).to_u32()
+            let under = false
+            for sprite in images.sprites { under = under || sprite.z < 0 }
+            for mode in if under { [1u32, 2] } else { [0u32, 0] } {
+                if mode == 2 { g.dispatch_sprites(mut s, images, grid, true, size, row, end, between) }
+                if mode == 2 { g.barrier(mut s, 0x800, 0x800, between) }
+                push[10] = mode
+                Vk.cmd_pipeline(p.pipeline, g.commands, COMPUTE, g.cells_pipeline)
+                Vk.cmd_push(p.push, g.commands, g.layout, COMPUTE_STAGE, 0, push.len().to_u32() * 4, push)
+                Vk.cmd_dispatch(p.dispatch, g.commands, across, down, 1)
+                if !under { break }
+            }
+            g.dispatch_sprites(mut s, images, grid, false, size, row, end, between)
+        }
+        row = end + 1
+    }
+    g.barrier(mut s, 0x800, 0x2000, Barrier { from: 0x40, to: 0, from_family: g.family, to_family: FAMILY_EXTERNAL, ..shared })
+    ok(Vk.end(p.end, g.commands), "vkEndCommandBuffer")?
+    let list = s.put(g.commands)
+    let submit = s.put(SubmitInfo { kind: 4, next: 0, waits: 0, wait: 0, stages: 0, count: 1, commands: list, signals: 0, signal: 0 })
+    ok(Vk.submit(p.submit, g.queue, 1, submit, g.fence), "vkQueueSubmit")?
+    let fence = s.put(g.fence)
+    ok(Vk.wait(p.wait, g.device, 1, fence, 1, FENCE_LIMIT_NS), "vkWaitForFences")?
+    ok(Vk.reset(p.reset, g.device, 1, fence), "vkResetFences")?
+    let bands: Vec<(u32, u32, u32)> = if t.fresh { Vec.filled(1, (0, g.height.to_u32(), g.width.to_u32())) } else { grid.damage(size.h, g.width.to_u32()) }
+    w.present(t.id, bands)
+    g.targets[pick] = Target { busy: true, fresh: false, ..t }
+    g.stale[pick] = Vec.filled(grid.rows, false)
+    let other = 1 - pick
+    if !g.targets[other].fresh { for r in 0..grid.rows { if grid.dirty[grid.slot(r)] { g.stale[other][r] = true } } }
+    true
+}

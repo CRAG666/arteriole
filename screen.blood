@@ -1,0 +1,44 @@
+/// Chooses who paints: the GPU when the compositor's one can, the CPU otherwise.
+namespace arteriole
+
+/// `gpu` holds one element once the GPU paints.
+pub struct Screen { cpu: Painter, gpu: Vec<Gpu>, pub waiting: bool }
+
+pub fn Screen.new() -> Screen { Screen { cpu: Painter.new(), gpu: [], waiting: config.USE_GPU } }
+
+/// Loads the driver after the CPU has shown the first frame, so the window opens without waiting for it.
+pub fn Screen.upgrade(mut s: Screen, mut w: Window) needs { Vk, Sys, std.Unsafe, std.sys.Stdio } {
+    s.waiting = false
+    try {
+        let g = Gpu.open(mut w)?
+        g.resize(mut w)?
+        s.gpu.push(move g)
+        s.cpu.close(mut w)
+        s.cpu = Painter.new()
+    } catch {
+        HostError { what } => std.sys.Stdio.eprintln("arteriole: painting on the CPU: $what"),
+    }
+}
+
+pub fn Screen.resize(mut s: Screen, mut w: Window, g: Grid) needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    if s.gpu.len() > 0 { s.gpu[0].resize(mut w)? } else { s.cpu.resize(mut w, g)? }
+}
+
+pub fn Screen.released(mut s: Screen, id: u32) {
+    s.cpu.released(id)
+    for g in mut s.gpu { g.released(id) }
+}
+
+pub fn Screen.rest(mut s: Screen) needs { Sys } { s.cpu.rest() }
+
+pub fn Screen.draw(mut s: Screen, mut w: Window, mut grid: Grid, mut glyphs: Glyphs, mut images: Images, t: vt.Terminal, o: Overlay) -> bool needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    if grid.moved && s.gpu.len() > 0 { grid.touch(0, grid.rows) }
+    let shown = if s.gpu.len() > 0 { s.gpu[0].draw(mut w, grid, mut glyphs, mut images, t, o)? } else { s.cpu.draw(mut w, grid, glyphs, mut images, t, o)? }
+    if shown {
+        grid.dirty = Vec.filled(grid.rows, false)
+        grid.moved = false
+        glyphs.changed.clear()
+        images.changed = false
+    }
+    shown
+}

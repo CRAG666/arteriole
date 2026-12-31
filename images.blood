@@ -1,0 +1,304 @@
+/// Kitty graphics: works out where each visible image goes and keeps it scaled to its exact size
+/// in pixels, so painting is a plain copy.
+namespace arteriole
+
+const PLACEHOLDER: u32 = 0x10_EEEE
+const MAX_NESTING: u64 = 8
+const MAX_PIXELS: u64 = 1 << 24
+const TEMP_MARK: str = "tty-graphics-protocol"
+const TEMP_DIRS: [str; 2] = ["/tmp/", "/dev/shm/"]
+const PRIVATE_DIRS: [str; 3] = ["/proc/", "/sys/", "/dev/"]
+
+/// Everything that decides a picture's pixels.
+@derive(Copy, Eq, std.Hash)
+struct Look { image: u32, gen: u64, x: u32, y: u32, w: u32, h: u32, wide: u64, tall: u64 }
+
+pub struct Picture { look: Look, pub pixels: Vec<u32>, pub broken: bool }
+
+/// A picture on the grid, in pixels from the grid's corner. Only `left..right` x `top..bottom` shows.
+@derive(Copy, Eq)
+pub struct Sprite {
+    pub picture: u64
+    look: Look
+    pub x: i64
+    pub y: i64
+    pub left: u64
+    pub right: u64
+    pub top: u64
+    pub bottom: u64
+    pub z: i32
+}
+
+@derive(Copy)
+struct Clock { frame: u32, due: u64 }
+
+pub struct Images {
+    pub sprites: Vec<Sprite>
+    pub pictures: Vec<Picture>
+    pub changed: bool
+    clocks: Map<u32, Clock>
+}
+
+pub fn Images.new() -> Images { Images { sprites: [], pictures: [], changed: false, clocks: Map.new() } }
+
+/// Drops the scaled pixels; `fetch` rebuilds them from the stored image when they are painted.
+pub fn Images.rest(mut m: Images) { for p in mut m.pictures { p.pixels = [] } }
+
+pub fn Images.fetch(mut m: Images, t: vt.Terminal, at: u64) {
+    if m.pictures[at].pixels.len() > 0 || m.pictures[at].broken { return }
+    let look = m.pictures[at].look
+    if t.sink.kitty.get_image(look.image) is .Some(index) { m.pictures[at].pixels = render(t.sink.kitty.images[index], look) }
+    m.pictures[at].broken = m.pictures[at].pixels.len() == 0
+}
+
+fn frame_of(img: vt.KittyImage) -> u32 {
+    if img.current_frame >= 1 && img.current_frame.to_u64() <= img.frames.len() + 1 { img.current_frame } else { 1 }
+}
+
+fn stamp_of(img: vt.KittyImage) -> (u32, u32, u64) {
+    let frame = frame_of(img)
+    if frame == 1 { return (img.width, img.height, img.root_gen) }
+    let f = (frame - 2).to_u64()
+    (img.frames[f].width, img.frames[f].height, img.frames[f].data_gen)
+}
+
+/// Area average when shrinking and bilinear when growing, over premultiplied colour.
+pub fn resample(from: [u8], channels: u64, stride: u64, x: u64, y: u64, w: u64, h: u64, wide: u64, tall: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(wide * tall, 0)
+    let step_x = w.to_f32() / wide.to_f32()
+    let step_y = h.to_f32() / tall.to_f32()
+    let half_x = std.num.max(step_x, 1.0) / 2.0
+    let half_y = std.num.max(step_y, 1.0) / 2.0
+    for row in 0..tall {
+        let mid_y = (row.to_f32() + 0.5) * step_y
+        let y0 = std.num.max(mid_y - half_y, 0.0)
+        let y1 = std.num.min(mid_y + half_y, h.to_f32())
+        for col in 0..wide {
+            let mid_x = (col.to_f32() + 0.5) * step_x
+            let x0 = std.num.max(mid_x - half_x, 0.0)
+            let x1 = std.num.min(mid_x + half_x, w.to_f32())
+            let sum: [f32; 4] = [0.0; 4]
+            let weight: f32 = 0.0
+            for sy in y0.to_u64()..std.num.min(std.f32.ceil(y1).to_u64(), h) {
+                let part_y = std.num.min((sy + 1).to_f32(), y1) - std.num.max(sy.to_f32(), y0)
+                for sx in x0.to_u64()..std.num.min(std.f32.ceil(x1).to_u64(), w) {
+                    let part = part_y * (std.num.min((sx + 1).to_f32(), x1) - std.num.max(sx.to_f32(), x0))
+                    let at = ((y + sy) * stride + x + sx) * channels
+                    let alpha = part * (if channels == 4 { from[at + 3].to_f32() / 255.0 } else { 1.0 })
+                    sum[0] += from[at].to_f32() * alpha
+                    sum[1] += from[at + 1].to_f32() * alpha
+                    sum[2] += from[at + 2].to_f32() * alpha
+                    sum[3] += alpha * 255.0
+                    weight += part
+                }
+            }
+            let texel: u32 = 0
+            if weight > 0.0 {
+                for c in 0..4u64 { texel |= std.num.min(sum[c] / weight + 0.5, 255.0).to_u32() << (c * 8).to_u32() }
+            }
+            out[row * wide + col] = texel
+        }
+    }
+    out
+}
+
+fn scaled(pixels: [u8], channels: u64, width: u32, height: u32, look: Look) -> Vec<u32> {
+    if pixels.len() < width.to_u64() * height.to_u64() * channels { return [] }
+    resample(
+        pixels, channels, width.to_u64(), look.x.to_u64(), look.y.to_u64(), look.w.to_u64(), look.h.to_u64(), look.wide, look.tall,
+    )
+}
+
+fn render(img: vt.KittyImage, look: Look) -> Vec<u32> {
+    let frame = frame_of(img)
+    let stamp = stamp_of(img)
+    let source = if frame == 1 { img.root } else { img.frames[(frame - 2).to_u64()].data }
+    match source {
+        .Rgba(bytes) => scaled(bytes.view_of(), 4, stamp.0, stamp.1, look),
+        .Rgb(bytes) => scaled(bytes.view_of(), 3, stamp.0, stamp.1, look),
+        .Png { bytes, .. } => {
+            let caps = image.Caps { max_pixels: MAX_PIXELS }
+            let decoded = image.png_decode(bytes.view_of(), caps, .Libpng) catch { _ => return [] }
+            scaled(decoded.pixels, 4, decoded.w, decoded.h, look)
+        },
+    }
+}
+
+fn key_of_placement(image: u32, placement: u32) -> u64 { (image.to_u64() << 32) | placement.to_u64() }
+
+/// Grid column and row of a placement, following `Relative` parents.
+fn anchor_of(all: [vt.KittyPlacement], places: Map<u64, u64>, start: u64, top: u64) -> Option<(i64, i64)> {
+    let at = start
+    let col: i64 = 0
+    let row: i64 = 0
+    for _ in 0..MAX_NESTING {
+        match all[at].anchor {
+            .Absolute { abs_row, col: c, .. } => return .Some((col + c.to_i64(), row + abs_row.to_i64() - top.to_i64())),
+            .Virtual => return .None,
+            .Relative { parent_image_id, parent_placement_id, offset_col, offset_row } => {
+                col += offset_col.to_i64()
+                row += offset_row.to_i64()
+                let .Some(parent) = places.lookup(key_of_placement(parent_image_id, parent_placement_id)) else { return .None }
+                at = parent
+            },
+        }
+    }
+    .None
+}
+
+fn Images.put(mut m: Images, t: vt.Terminal, p: vt.KittyPlacement, x: i64, y: i64, w: u64, h: u64, clip: (i64, i64, i64, i64)) {
+    let .Some(index) = t.sink.kitty.get_image(p.image_id) else { return }
+    let stamp = stamp_of(t.sink.kitty.images[index])
+    let from_x = std.num.min(p.src_x, stamp.0)
+    let from_y = std.num.min(p.src_y, stamp.1)
+    let across = if p.src_w > 0 { std.num.min(p.src_w, stamp.0 - from_x) } else { stamp.0 - from_x }
+    let down = if p.src_h > 0 { std.num.min(p.src_h, stamp.1 - from_y) } else { stamp.1 - from_y }
+    if across == 0 || down == 0 { return }
+    let wide = w
+    let tall = h
+    if wide == 0 && tall == 0 {
+        wide = across.to_u64()
+        tall = down.to_u64()
+    } else if wide == 0 {
+        wide = std.num.max(tall * across.to_u64() / down.to_u64(), 1)
+    } else if tall == 0 {
+        tall = std.num.max(wide * down.to_u64() / across.to_u64(), 1)
+    }
+    if wide > MAX_PIXELS || tall > MAX_PIXELS / wide { return }
+    let left = std.num.max(x, clip.0)
+    let top = std.num.max(y, clip.1)
+    let right = std.num.min(x + wide.to_i64(), clip.2)
+    let bottom = std.num.min(y + tall.to_i64(), clip.3)
+    if left >= right || top >= bottom { return }
+    m.sprites.push(Sprite {
+        picture: 0, look: Look { image: p.image_id, gen: stamp.2, x: from_x, y: from_y, w: across, h: down, wide, tall },
+        x, y, left: left.to_u64(), right: right.to_u64(), top: top.to_u64(), bottom: bottom.to_u64(), z: p.z_index,
+    })
+}
+
+/// Finds the visible images and marks the rows they enter or leave.
+pub fn Images.sync(mut m: Images, t: vt.Terminal, mut g: Grid, size: CellSize, top: u64) {
+    if t.kitty_placement_count() == 0 && m.sprites.len() == 0 { return }
+    let old = std.mem.take(mut m.sprites)
+    let all = t.kitty_placements_sorted(t.is_alt_screen())
+    let limit = ((g.cols * size.w).to_i64(), (g.rows * size.h).to_i64())
+    let runs: Vec<vt.KittyVirtualRun> = []
+    for p in all { if p.anchor is .Virtual && runs.len() == 0 { runs = vt.kitty_scan_viewport_placeholders(t) } }
+    let places: Map<u64, u64> = Map.new()
+    for i in 0..all.len() {
+        places.insert(key_of_placement(all[i].image_id, 0), i)
+        places.insert(key_of_placement(all[i].image_id, all[i].placement_id), i)
+    }
+    for i in 0..all.len() {
+        let p = all[i]
+        if p.anchor is .Virtual {
+            let cols = std.num.max(p.cols, 1).to_u64()
+            let rows = std.num.max(p.rows, 1).to_u64()
+            for run in runs {
+                if run.image_id != p.image_id || (run.placement_id != 0 && run.placement_id != p.placement_id) { continue }
+                let x = (run.col * size.w).to_i64()
+                let y = (run.row * size.h).to_i64()
+                let clip = (x, y, x + (run.width_cols.to_u64() * size.w).to_i64(), y + (run.height_rows.to_u64() * size.h).to_i64())
+                let origin_x = x - (run.src_col.to_u64() * size.w).to_i64()
+                let origin_y = y - (run.src_row.to_u64() * size.h).to_i64()
+                m.put(t, p, origin_x, origin_y, cols * size.w, rows * size.h, clip)
+            }
+        } else if anchor_of(all, places, i, top) is .Some(at) {
+            let x = at.0 * size.w.to_i64() + p.cell_x_off.to_i64()
+            let y = at.1 * size.h.to_i64() + p.cell_y_off.to_i64()
+            m.put(t, p, x, y, p.req_cols.to_u64() * size.w, p.req_rows.to_u64() * size.h, (0, 0, limit.0, limit.1))
+        }
+    }
+    m.load()
+    if m.sprites == old { return }
+    if m.sprites.len() == 0 { m.changed = true }
+    if g.moved {
+        g.touch(0, g.rows)
+        return
+    }
+    for list in [old.view_of(), m.sprites.view_of()] {
+        for s in list { g.touch(s.top / size.h, std.num.min((s.bottom + size.h - 1) / size.h, g.rows)) }
+    }
+}
+
+/// Gives every sprite its picture, reusing those that did not change.
+fn Images.load(mut m: Images) {
+    let before = std.mem.take(mut m.pictures)
+    let known: Map<Look, u64> = Map.new()
+    let kept: Vec<Option<Picture>> = []
+    for p in move before {
+        known.insert(p.look, kept.len())
+        kept.push(.Some(move p))
+    }
+    let placed: Map<Look, u64> = Map.new()
+    for i in 0..m.sprites.len() {
+        let look = m.sprites[i].look
+        if placed.lookup(look) is .Some(at) {
+            m.sprites[i].picture = at
+            continue
+        }
+        let reused: Option<Picture> = if known.lookup(look) is .Some(at) { std.mem.take(mut kept[at]) } else { .None }
+        let picture = match move reused {
+            .Some(p) => p,
+            .None => {
+                m.changed = true
+                Picture { look, pixels: [], broken: false }
+            },
+        }
+        placed.insert(look, m.pictures.len())
+        m.sprites[i].picture = m.pictures.len()
+        m.pictures.push(move picture)
+    }
+}
+
+/// Advances the visible animations and returns when the next frame is due.
+pub fn Images.tick(mut m: Images, mut t: vt.Terminal, now: u64) -> (bool, Option<u64>) {
+    if t.kitty_placement_count() == 0 { return (false, .None) }
+    let advanced = false
+    let next: Option<u64> = .None
+    let clocks: Map<u32, Clock> = Map.new()
+    for s in m.sprites {
+        let id = s.look.image
+        if clocks.lookup(id) is .Some(_) { continue }
+        let .Some(index) = t.sink.kitty.get_image(id) else { continue }
+        if t.sink.kitty.images[index].frames.len() == 0 || t.sink.kitty.images[index].anim_state is .Stopped { continue }
+        let frame = frame_of(t.sink.kitty.images[index])
+        let gap = if frame == 1 { t.sink.kitty.images[index].root_gap_ms } else { t.sink.kitty.images[index].frames[(frame - 2).to_u64()].gap_ms }
+        let wait = std.num.max(gap, 0).to_u64() * 1_000_000
+        let clock = Clock { frame, due: now + wait }
+        if m.clocks.lookup(id) is .Some(c) { if c.frame == frame { clock = c } }
+        if now >= clock.due {
+            if t.kitty_advance_frame(id) is .Some(following) {
+                advanced = true
+                clock = Clock { frame: following, due: now }
+            } else {
+                continue
+            }
+        }
+        clocks.insert(id, clock)
+        next = .Some(std.num.min(clock.due, next ?? std.u64.MAX))
+    }
+    m.clocks = move clocks
+    (advanced, next)
+}
+
+fn starts_with_any(path: str, dirs: [str]) -> bool {
+    for d in dirs { if path.starts_with(d) { return true } }
+    false
+}
+
+/// Reads what an application sent by name instead of inline. Only regular files, and only
+/// marked temporary files are deleted.
+pub fn load_transfer(r: vt.KittyTransferRequest) -> Result<Vec<u8>, vt.KittyTransferError> needs { std.sys.Fs, Sys } {
+    let path = if r.medium is .SharedMem { "/dev/shm/${r.path}" } else { r.path.clone() }
+    if path.contains("/../") { return .Err(.InvalidPath) }
+    let temporary = starts_with_any(path, TEMP_DIRS)
+    if !temporary && starts_with_any(path, PRIVATE_DIRS) { return .Err(.AccessDenied) }
+    let whole = std.sys.Fs.read_regular_bounded(path, r.max_bytes + r.offset) catch { std.sys.IoError { .. } => return .Err(.NotFound) }
+    if !r.is_query && (r.medium is .SharedMem || (r.medium is .TempFile && temporary && path.contains(TEMP_MARK))) {
+        let _ = Sys.unlink(terminated(path))
+    }
+    if r.offset > whole.len() { return .Err(.InvalidOffset) }
+    let end = if r.size > 0 { std.num.min(r.offset + r.size, whole.len()) } else { whole.len() }
+    .Ok(whole.view_of()[r.offset..end].to_vec())
+}

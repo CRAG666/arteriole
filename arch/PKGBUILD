@@ -1,0 +1,47 @@
+# Builds the sources of the folder above, with the configuration in its config.blood.
+# For a CPU without AVX2: BLOOD_CPU=generic makepkg -si
+# With `blood` in the PATH, a copy of config.blood in ~/.config/arteriole rebuilds your own arteriole on each change.
+pkgname=arteriole
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Small, fast terminal for Wayland with kitty images, written in Blood'
+arch=(x86_64 aarch64)
+license=(LicenseRef-unspecified)
+depends=(glibc libxkbcommon fontconfig less xdg-utils)
+makedepends=(clang lld git)
+optdepends=('libnotify: notifications'
+            'noto-fonts-emoji: color emoji'
+            'noto-fonts-cjk: Chinese, Japanese and Korean'
+            'vulkan-icd-loader: painting on the GPU')
+options=(!lto !debug)
+_blood=0.0.28
+source=(arteriole.desktop)
+source_x86_64=("https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-x86_64.tar.gz")
+source_aarch64=("https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-arm64.tar.gz")
+noextract=("blood-$_blood-linux-x86_64.tar.gz" "blood-$_blood-linux-arm64.tar.gz")
+sha256sums=(c391d2e16c728e1ccd479936e8f6c58db93cf06e4cecde6eea4e13737eb722d4)
+sha256sums_x86_64=(6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b)
+sha256sums_aarch64=(657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce)
+
+prepare() {
+  rm -rf toolchain "$pkgname"
+  mkdir -p toolchain "$pkgname"
+  tar -xzf blood-$_blood-linux-*.tar.gz -C toolchain
+  cp -r "$startdir"/../{*.blood,package.lock,arteriole.profdata,shaders} "$pkgname/"
+}
+
+build() {
+  cd "$pkgname"
+  export BLOOD_DB="$srcdir/db" BLOOD_PKG_CACHE="$srcdir/deps"
+  local blood
+  blood=$(find "$srcdir/toolchain" -name blood -type f -perm -u+x -print -quit)
+  "$blood" build --release --pgo use=arteriole.profdata -o arteriole
+}
+
+package() {
+  install -Dm644 arteriole.desktop -t "$pkgdir/usr/share/applications"
+  cd "$pkgname"
+  install -Dm755 arteriole -t "$pkgdir/usr/bin"
+  install -d "$pkgdir/usr/share/arteriole"
+  cp -r --no-preserve=ownership *.blood package.lock arteriole.profdata shaders "$pkgdir/usr/share/arteriole/"
+}

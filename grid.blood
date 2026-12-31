@@ -1,0 +1,248 @@
+/// Screen cells ready to draw, kept in a ring of rows: scrolling moves `base` instead of cells,
+/// and only rows whose `RowKey` changed are rebuilt.
+namespace arteriole
+
+const DECO_STRIKE: u32 = 1 << 27
+const DECO_OVERLINE: u32 = 1 << 28
+
+const LONGEST_LIGATURE: u64 = 4
+
+@derive(Copy)
+pub struct Theme {
+    pub foreground: u32
+    pub background: u32
+    pub cursor: u32
+    pub selection: u32
+    pub selected_text: u32
+    pub colors: [u32; 18]
+}
+
+@repr(C) @derive(Copy)
+pub struct Cell { pub glyph: u32, pub fg: u32, pub bg: u32, pub deco: u32 }
+
+pub struct Grid {
+    pub cols: u64
+    pub rows: u64
+    pub base: u64
+    pub cells: Vec<Cell>
+    keys: Vec<vt.RowKey>
+    palette: Vec<u32>
+    pub fg: u32
+    pub bg: u32
+    pub cursor: u32
+    pub selection: u32
+    pub selected_text: u32
+    /// By slot, like `used`: a row that only moves stays clean.
+    pub dirty: Vec<bool>
+    pub used: Vec<u64>
+    pub moved: bool
+    /// Pixels from the window's corner to the first cell.
+    pub left: u64
+    pub top: u64
+    alternate: bool
+}
+
+fn pack(c: vt.Rgb) -> u32 { (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32() }
+fn unpack(c: u32) -> vt.Rgb { vt.Rgb.new((c >> 16).to_u8(), (c >> 8).to_u8(), c.to_u8()) }
+
+pub fn palette_of(t: Theme) -> vt.Palette {
+    let p = vt.Palette.default_dark()
+    for i in 0..16u64 { p.base_ansi[i] = unpack(t.colors[i]) }
+    for i in 16..18u64 { p.set(.Palette(i.to_u8()), unpack(t.colors[i])) }
+    p.base_fg = unpack(t.foreground)
+    p.base_bg = unpack(t.background)
+    p.base_cursor = unpack(t.cursor)
+    p
+}
+
+pub fn Grid.new() -> Grid {
+    Grid {
+        cols: 0, rows: 0, base: 0, cells: [], keys: [], palette: [], fg: 0, bg: 0, cursor: 0, selection: 0, selected_text: 0,
+        dirty: [], used: [], moved: false, left: 0, top: 0, alternate: false,
+    }
+}
+
+fn blank_cells(n: u64) -> Vec<Cell> { Vec.filled(n, Cell { glyph: 0, fg: 0, bg: 0, deco: 0 }) }
+
+/// Frees the cells; the next `sync` builds them again.
+pub fn Grid.rest(mut g: Grid, mut glyphs: Glyphs) {
+    for c in g.cells { glyphs.release(c.glyph) }
+    g.cells = []
+}
+
+/// Drops every cell. Call it after the glyph cache was rebuilt or the grid changed size.
+pub fn Grid.reset(mut g: Grid, rows: u64, cols: u64) {
+    g.rows = rows
+    g.cols = cols
+    g.base = 0
+    g.cells = blank_cells(rows * cols)
+    g.keys = Vec.filled(rows, vt.RowKey.new(vt.RowId.new(std.u64.MAX), vt.RowGen.new(0)))
+    g.dirty = Vec.filled(rows, true)
+    g.used = Vec.filled(rows, cols)
+}
+
+pub fn Grid.touch(mut g: Grid, top: u64, bottom: u64) { for row in top..bottom { g.dirty[g.slot(row)] = true } }
+
+/// Dirty rows joined into (top, height, width) pixel bands.
+pub fn Grid.damage(g: Grid, h: u64, wide: u32) -> Vec<(u32, u32, u32)> {
+    let bands: Vec<(u32, u32, u32)> = []
+    let row: u64 = 0
+    while row < g.rows {
+        let end = row
+        while end < g.rows && g.dirty[g.slot(end)] { end += 1 }
+        if end > row { bands.push(((g.top + row * h).to_u32(), ((end - row) * h).to_u32(), wide)) }
+        row = end + 1
+    }
+    bands
+}
+
+pub fn Grid.set_palette(mut g: Grid, p: vt.Palette) {
+    g.palette.clear()
+    for i in 0..256u64 { g.palette.push(pack(p.get(.Palette(i.to_u8())))) }
+    g.fg = pack(p.get(.Foreground))
+    g.bg = pack(p.get(.Background))
+    g.cursor = pack(p.get(.Cursor))
+    for key in mut g.keys { key = vt.RowKey.new(vt.RowId.new(std.u64.MAX), vt.RowGen.new(0)) }
+}
+
+pub fn Grid.slot(g: Grid, row: u64) -> u64 {
+    let at = g.base + row
+    if at >= g.rows { at - g.rows } else { at }
+}
+
+/// The row a slot shows: the inverse of `slot`.
+pub fn Grid.row(g: Grid, slot: u64) -> u64 { if slot >= g.base { slot - g.base } else { slot + g.rows - g.base } }
+
+/// Finds how far the view scrolled. Row ids grow by a fixed stride, so this is a subtraction.
+fn Grid.follow(mut g: Grid, first: vt.RowId, stride: u64) {
+    let old = g.keys[g.slot(0)].id.raw()
+    let new = first.raw()
+    if old == std.u64.MAX || old == new || stride == 0 { return }
+    let up = new > old
+    let shift = (if up { new - old } else { old - new }) / stride
+    if shift >= g.rows { return }
+    if up {
+        if g.keys[g.slot(shift)].id != first { return }
+        g.base = g.slot(shift)
+    } else {
+        g.base = g.slot(g.rows - shift)
+    }
+    g.moved = true
+}
+
+pub fn Grid.sync(mut g: Grid, t: vt.Terminal, fonts: [text.font.Face], maps: [[u8]], mut glyphs: Glyphs) needs { Sys } {
+    let alternate = t.is_alt_screen()
+    if alternate != g.alternate {
+        g.alternate = alternate
+        for key in mut g.keys { key = vt.RowKey.new(vt.RowId.new(std.u64.MAX), vt.RowGen.new(0)) }
+    }
+    let stride = if alternate { t.alt.pages.row_id_stride } else { t.primary.pages.row_id_stride }
+    g.follow(t.row_id(0), stride)
+    let rested = g.cells.len() == 0
+    if rested { g.cells = blank_cells(g.rows * g.cols) }
+    for row in 0..g.rows {
+        let key = t.row_key(row)
+        let slot = g.slot(row)
+        let changed = g.keys[slot] != key
+        if changed || rested {
+            g.keys[slot] = key
+            if alternate { g.build(t.alt, row, slot, fonts, mut glyphs) } else { g.build(t.primary, row, slot, fonts, mut glyphs) }
+            g.dirty[slot] = g.dirty[slot] || changed
+            glyphs.forget_fonts(maps, FONT_BATCH)
+        }
+    }
+    glyphs.forget_fonts(maps, 1)
+}
+
+fn Grid.color(g: Grid, c: vt.Color, default: u32) -> u32 {
+    match c {
+        .Default => default,
+        .Indexed(i) => g.palette[i.to_u64()],
+        .Rgb { r, g: green, b } => (r.to_u32() << 16) | (green.to_u32() << 8) | b.to_u32(),
+    }
+}
+
+fn dim(c: u32, back: u32) -> u32 { ((c >> 1) & 0x7F_7F7F) + ((back >> 1) & 0x7F_7F7F) }
+
+fn Grid.paint(g: Grid, s: vt.Style) -> Cell {
+    let fg = g.color(s.fg(), g.fg)
+    let bg = g.color(s.bg(), g.bg)
+    if s.has_attr(vt.ATTR_REVERSE) {
+        let swap = fg
+        fg = bg
+        bg = swap
+    }
+    if s.has_attr(vt.ATTR_DIM) { fg = dim(fg, bg) }
+    if s.has_attr(vt.ATTR_HIDDEN) { fg = bg }
+    let deco = g.color(s.underline_color(), fg) | (s.underline().to_u64().to_u32() << 24)
+    if s.has_attr(vt.ATTR_STRIKE) { deco |= DECO_STRIKE }
+    if s.has_attr(vt.ATTR_OVERLINE) { deco |= DECO_OVERLINE }
+    Cell { glyph: 0, fg, bg, deco: if deco >> 24 == 0 { 0 } else { deco } }
+}
+
+fn cell_in(s: vt.Screen, page: u64, first: u64, col: u64) -> vt.Cell { vt.Cell.from_raw(std.buf.get<u64>(s.pages.pages[page].cells, first + col)) }
+
+/// The character of a cell when it is a plain one that looks like `like`, else 0.
+fn plain_like(c: vt.Cell, like: vt.Cell) -> u32 {
+    if c.tag_bits() != like.tag_bits() || c.style_id() != like.style_id() || c.width_bits() != like.width_bits() { 0 } else { c.codepoint() }
+}
+
+fn Grid.build(mut g: Grid, s: vt.Screen, row: u64, slot: u64, fonts: [text.font.Face], mut glyphs: Glyphs) {
+    let at = s.pages.locate(s.viewport_abs_row(row))
+    let page = at.page_id.to_u64()
+    let last_style: u32 = 0xFFFF_FFFF
+    let look = g.paint(vt.Style.default())
+    let font_style: u64 = 0
+    let lead: Vec<u32> = [32]
+    let lead_cells: u64 = 1
+    let used: u64 = 0
+    let shape: (u64, u64) = (0, 0)
+    let part: u64 = 0
+    for col in 0..g.cols {
+        let c = cell_in(s, page, at.cell_off, col)
+        let tag = c.tag_bits()
+        let id = if tag >= vt.TAG_BG_PALETTE { 0x100_0000 | c.payload() | (tag.to_u32() << 28) } else { c.style_id().to_u32() }
+        if id != last_style {
+            last_style = id
+            let style = vt.resolve_cell_style(c, s.pages.pages[page].styles.get(c.style_id()))
+            look = g.paint(style)
+            font_style = (if style.has_attr(vt.ATTR_BOLD) { 1 } else { 0 }) | (if style.has_attr(vt.ATTR_ITALIC) { 2 } else { 0 })
+        }
+        let glyph: u32 = 0
+        if config.LIGATURES && part == shape.1 && tag < vt.TAG_GRAPHEME && c.codepoint() > 32 {
+            shape = (0, 0)
+            part = 0
+            let shaper = glyphs.shapers[font_style]
+            if shaper.starts_ligature(c.codepoint()) {
+                let run: Vec<u32> = [c.codepoint()]
+                for next in col + 1..std.num.min(col + LONGEST_LIGATURE, g.cols) { run.push(plain_like(cell_in(s, page, at.cell_off, next), c)) }
+                if run.len() > 1 && run[1] > 32 { shape = shaper.ligature(fonts[font_style], run) ?? (0, 0) }
+            } else if col > 0 && col + 1 < g.cols && shaper.may_swap(c.codepoint()) {
+                let before = plain_like(cell_in(s, page, at.cell_off, col - 1), c)
+                let after = plain_like(cell_in(s, page, at.cell_off, col + 1), c)
+                if shaper.swap(fonts[font_style], before, c.codepoint(), after) is .Some(id) { shape = (id, 1) }
+            }
+        }
+        if part < shape.1 {
+            glyph = glyphs.acquire_shaped(fonts, shape.0, font_style, shape.1, part)
+            part += 1
+        } else if c.width_bits() == vt.WIDE_TAIL {
+            if lead[0] > 32 { glyph = glyphs.acquire(fonts, lead, font_style, 2, 1) }
+        } else {
+            lead.clear()
+            if tag == vt.TAG_GRAPHEME {
+                for cp in s.pages.pages[page].graphemes.get(c.grapheme_index()) { lead.push(cp) }
+            } else {
+                lead.push(c.codepoint())
+            }
+            lead_cells = if c.width_bits() == vt.WIDE_PRIMARY { 2 } else { 1 }
+            if lead.len() == 0 { lead.push(32) }
+            if lead[0] > 32 && lead[0] != PLACEHOLDER { glyph = glyphs.acquire(fonts, lead, font_style, lead_cells, 0) }
+        }
+        let put = slot * g.cols + col
+        glyphs.release(g.cells[put].glyph)
+        g.cells[put] = Cell { glyph, ..look }
+        if glyph != 0 || look.bg != g.bg || look.deco != 0 { used = col + 1 }
+    }
+    g.used[slot] = used
+}

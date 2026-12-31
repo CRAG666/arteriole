@@ -1,0 +1,14 @@
+Package {
+    name: "arteriole"
+    version: "0.1.0"
+    entry: "arteriole.main"
+    deps: [Dep { name: "text.font", source: .Blood }, Dep { name: "image", source: .Blood }, Dep { name: "vt", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["@indirect", "dlopen", "memset", "inotify_init1", "inotify_add_watch", "readlink", "unlink", "madvise", "malloc_trim", "send", "usleep", "prctl", 
+            "malloc", "free", "memcpy", "socket", "connect", "sendmsg", "recvmsg", "memfd_create", "ftruncate",
+            "mmap", "munmap", "pipe2", "read", "write", "close", "poll", "signal", "xkb_*", "posix_openpt",
+            "grantpt", "unlockpt", "ptsname_r", "ioctl", "setenv", "dlsym", "posix_spawn*", "sigfillset", "chdir", "execv",
+        ]
+        linux: Link { libs: ["xkbcommon"] }
+    }
+}

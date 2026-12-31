@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(std430, binding = 2) buffer Pixels { uint pixels[]; };
+layout(std430, binding = 3) readonly buffer Pictures { uint pictures[]; };
+layout(push_constant) uniform Push {
+    ivec2 to;
+    ivec2 size;
+    ivec2 from;
+    int wide;
+    int base;
+    int stride;
+};
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    vec4 front = unpackUnorm4x8(pictures[base + (from.y + p.y) * wide + from.x + p.x]);
+    int target = (to.y + p.y) * stride + to.x + p.x;
+    uint b = pixels[target];
+    vec3 back = vec3((b >> 16) & 255u, (b >> 8) & 255u, b & 255u) / 255.0;
+    uvec3 o = uvec3(clamp(front.rgb + back * (1.0 - front.a), 0.0, 1.0) * 255.0 + 0.5);
+    pixels[target] = (o.r << 16) | (o.g << 8) | o.b;
+}
