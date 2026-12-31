@@ -44,6 +44,8 @@ struct Repeat { key: u32, due: u64 }
 
 /// Widest and tallest window, in logical pixels.
 const MAX_SIDE: u32 = 16384
+/// The same in real pixels: columns and positions fit in 16 bits, as in the kernel's window size.
+const MAX_PIXEL_SIDE: u32 = 65535
 const FIRST_SERVER_ID: u32 = 0xFF00_0000
 const NAMES: [(str, Role, u32); 12] = [
     ("wl_compositor", .Compositor, 4), ("wl_shm", .Shm, 1), ("wl_seat", .Seat, 8), ("xdg_wm_base", .WmBase, 2),
@@ -94,10 +96,8 @@ pub struct Window {
     pub pointer_y: f32
     wheel: f32
     wheel_exact: bool
-    xkb: u64
-    keymap: u64
-    state: u64
-    compose: u64
+    pub keymap: Keymap
+    compose: Compose
     repeat_rate: u32
     repeat_delay: u32
     repeat: Option<Repeat>

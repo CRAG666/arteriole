@@ -35,7 +35,7 @@ pub fn Screen.draw(mut s: Screen, mut w: Window, mut grid: Grid, mut glyphs: Gly
     if grid.moved && s.gpu.len() > 0 { grid.touch(0, grid.rows) }
     let shown = if s.gpu.len() > 0 { s.gpu[0].draw(mut w, grid, mut glyphs, mut images, t, o)? } else { s.cpu.draw(mut w, grid, glyphs, mut images, t, o)? }
     if shown {
-        grid.dirty = Vec.filled(grid.rows, false)
+        grid.dirty = Vec.filled(grid.rows, UNCHANGED)
         grid.moved = false
         glyphs.changed.clear()
         images.changed = false

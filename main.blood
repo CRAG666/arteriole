@@ -13,6 +13,8 @@ const FLOOD_GAP_NS: u64 = 200_000
 const FLOOD_BYTES: u64 = 1_048_576
 const FLOOD_FRAME_NS: u64 = 33_000_000
 const PR_SET_TIMERSLACK: i32 = 29
+/// `vt` keeps 256 answers per feed and the shortest question has 2 bytes.
+const FEED_SIZE: u64 = 512
 const READ_BUDGET: u64 = 1_048_576
 const STYLES: [(str, str); 4] = [
     (config.FONT, "monospace"), (config.FONT_BOLD, "monospace:bold"), (config.FONT_ITALIC, "monospace:italic"),
@@ -29,6 +31,8 @@ const REPLY_LIMIT: u64 = 1 << 20
 const COPY: [u8] = b"\x1b]52;"
 const OSC_LIMIT: u64 = 16384
 const COPY_LIMIT: u64 = 1 << 26
+/// The longest request about the cursor, less one byte.
+const SEAM: u64 = 7
 const NOTICE_GAP_NS: u64 = 1_000_000_000
 const NOTICE_LIMIT: u64 = 4096
 const SCHEMES: [str; 5] = ["https://", "http://", "ftp://", "file://", "mailto:"]
@@ -79,6 +83,10 @@ struct App {
     sent: u64
     events: Vec<vt.Event>
     chunk: Vec<u8>
+    /// The last bytes of the read before.
+    tail: Vec<u8>
+    /// Whether an application asked for a block cursor.
+    block: bool
     zoom: f32
     scale: f32
     overlay: Overlay
@@ -94,8 +102,10 @@ struct App {
     command_at: u64
     old_slot: u64
     idle_at: Option<u64>
+    /// When to give back what a flood left, even if something keeps moving on the screen.
+    trim_at: Option<u64>
     held: vt.MouseButton
-    clicks: u64
+    clicks: u8
     clicked_at: u64
     wheel: f32
     last_cell: (u64, u64)
@@ -177,9 +187,9 @@ fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Reb
     term.feed_str(match config.CURSOR { .Block => "\x1b[2 q", .Underline => "\x1b[4 q", .Bar => "\x1b[6 q" })
     let a = App {
         term, glyphs, grid: Grid.new(), screen: Screen.new(), images: Images.new(), frame_at: .None, pty: tty_spawn(argv, config.ROWS, config.COLS)?,
-        tx: std.bytes.Bytes.new(), copied: [], replied: 0, title: .None, titled: o.title.len() > 0, notice: ("", ""), noticed_at: 0, sent: 0, events: [], chunk: Vec.filled(READ_SIZE, 0), zoom: config.FONT_SIZE, scale: w.scale,
+        tx: std.bytes.Bytes.new(), copied: [], replied: 0, title: .None, titled: o.title.len() > 0, notice: ("", ""), noticed_at: 0, sent: 0, events: [], chunk: Vec.filled(READ_SIZE, 0), tail: [], block: false, zoom: config.FONT_SIZE, scale: w.scale,
         overlay: Overlay { cursor_row: 0, cursor_col: 0, cursor_shape: 0, sel_first: 0, sel_last: 0, selected: false },
-        focused: true, frame_due: true, dirty: true, recolor: true, sync_since: .None, idle_at: .None, fed: 0, read_at: 0, drawn_at: 0, hold: .None,
+        focused: true, frame_due: true, dirty: true, recolor: true, sync_since: .None, idle_at: .None, trim_at: .None, fed: 0, read_at: 0, drawn_at: 0, hold: .None,
         command_at: 0, old_slot: 0, held: .None, clicks: 0,
         clicked_at: 0, wheel: 0.0, last_cell: (0, 0), done: false,
     }
@@ -190,6 +200,7 @@ fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Reb
     rebuild.watch()
     while !a.done && !w.closed {
         let deadline = a.idle_at
+        if a.trim_at is .Some(at) { deadline = .Some(std.num.min(at, deadline ?? std.u64.MAX)) }
         if a.sync_since is .Some(at) { deadline = .Some(std.num.min(at + SYNC_LIMIT_NS, deadline ?? std.u64.MAX)) }
         if a.hold is .Some(at) { deadline = .Some(std.num.min(at, deadline ?? std.u64.MAX)) }
         if a.frame_at is .Some(at) { deadline = .Some(std.num.min(at, deadline ?? std.u64.MAX)) }
@@ -213,6 +224,7 @@ fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Reb
             a.dirty = a.dirty || ticked.0
         }
         a.render(mut w, fonts, maps)?
+        if a.trim_at is .Some(at) { if std.perf.now_ns() >= at { a.trim() } }
         if a.idle_at is .Some(at) { if std.perf.now_ns() >= at { a.rest() } }
         if a.screen.waiting && !a.frame_due {
             w.flush()
@@ -296,7 +308,7 @@ fn App.open_history(a: App) needs { Sys, Tty, std.Unsafe, std.sys.Stdio, std.sys
 }
 
 /// Fits the grid to the window; `force` also rebuilds the glyph cache.
-fn App.layout(mut a: App, mut w: Window, fonts: [text.font.Face], force: bool) needs { Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+fn App.layout(mut a: App, mut w: Window, fonts: [text.font.Face], force: bool) needs { Sys, Tty, Vk, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { HostError } {
     let rebuilt = force || a.scale != w.scale
     if rebuilt {
         a.scale = w.scale
@@ -317,6 +329,8 @@ fn App.layout(mut a: App, mut w: Window, fonts: [text.font.Face], force: bool) n
         tty_resize(a.pty, rows, cols, width, height)
         if !rebuilt { for c in a.grid.cells { a.glyphs.release(c.glyph) } }
         a.grid.reset(rows, cols)
+        a.answer(mut w, false)
+        a.flush()
     }
     a.screen.resize(mut w, a.grid)?
     a.grid.touch(0, a.grid.rows)
@@ -397,7 +411,7 @@ fn App.on_key(mut a: App, mut w: Window, fonts: [text.font.Face], press: KeyPres
     a.flush()
 }
 
-fn App.set_zoom(mut a: App, mut w: Window, fonts: [text.font.Face], size: f32) needs { Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+fn App.set_zoom(mut a: App, mut w: Window, fonts: [text.font.Face], size: f32) needs { std.sys.Fs, std.sys.Stdio, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
     a.zoom = std.f32.clamp(size, 4.0, 200.0)
     a.layout(mut w, fonts, true)?
 }
@@ -481,7 +495,7 @@ fn App.on_motion(mut a: App, w: Window) needs { Sys } {
     a.last_cell = at
     let tracking = a.term.modes().mouse_tracking
     if (tracking is .Any) || ((tracking is .Button) && !(a.held is .None)) {
-        a.report_mouse(w, a.held, .Move, w.mods())
+        a.report_mouse(w, a.held, .Move, w.keymap.key_mods())
         return
     }
     if !(tracking is .None) || !(a.held is .Left) { return }
@@ -500,7 +514,7 @@ fn App.on_wheel(mut a: App, w: Window, steps: f32) needs { Sys } {
     a.wheel -= lines.to_f32()
     let count = std.num.min((if lines < 0 { -lines } else { lines }).to_u64(), a.grid.rows)
     if tracked {
-        for _ in 0..count { a.report_mouse(w, if lines < 0 { .WheelUp } else { .WheelDown }, .Press, w.mods()) }
+        for _ in 0..count { a.report_mouse(w, if lines < 0 { .WheelUp } else { .WheelDown }, .Press, w.keymap.key_mods()) }
     } else if a.term.is_alt_screen() {
         let key: vt.Key = if lines < 0 { .Up } else { .Down }
         for _ in 0..count { a.tx.push_bytes(a.term.encode_key(vt.KeyEvent { key }, .None).view_of()) }
@@ -518,24 +532,47 @@ fn App.select(mut a: App, sel: Option<vt.Selection>) {
 /// Feeds `n` bytes of `chunk`, pausing where an application names a file with image data.
 /// `vt` confirms animation controls (`a=a`), which kitty never does and applications do not read.
 fn App.feed(mut a: App, mut w: Window, n: u64) needs { std.sys.Fs, std.sys.Stdio, Tty, std.Unsafe, Sys } {
-    if n < FULL_READ {
-        let reset = std.bytes.find(a.chunk, 0, n, b"\x1b[0 q")
-        if reset < n { a.chunk[reset + 2] = match config.CURSOR { .Block => '2', .Underline => '4', .Bar => '6' } }
-    }
     let at: u64 = 0
+    let graphics: u64 = 0
     while at < n {
-        let end = std.bytes.find(a.chunk, at, n, b"\x1b_G")
+        if graphics <= at { graphics = std.bytes.find(a.chunk, at, n, b"\x1b_G") }
+        let end = std.num.min(graphics, at + FEED_SIZE)
         let mute = false
-        if end == at {
+        if graphics == at {
             end = std.num.min(std.bytes.find(a.chunk, at, n, b"\x1b\\") + 2, n)
             mute = std.bytes.find(a.chunk, at, end, b"a=a") < end
         }
-        if mute { a.answer(mut w, false) }
         let step = a.term.feed_until_kitty_transfer(a.chunk.view_of()[at..end])
         at += step.consumed
         if step.request is .Some(request) { a.term.complete_kitty_transfer(load_transfer(request)) }
-        if mute { a.answer(mut w, true) }
+        a.answer(mut w, mute)
     }
+    a.tell_blocks(n)
+}
+
+/// `vt` has the same state for the usual cursor and for a block an application asks for. Which one it
+/// is depends on the last request, that may have come split between two reads. Leaving the other screen
+/// counts as asking for the usual one: `xterm-256color` says `ESC[2 q` does, and editors believe it.
+fn App.tell_blocks(mut a: App, n: u64) {
+    let seam = a.tail.clone()
+    seam.append_move(a.chunk.view_of()[0..std.num.min(n, SEAM)].to_vec())
+    a.tail = if n < SEAM { seam.view_of()[seam.len().saturating_sub(SEAM)..].to_vec() } else { a.chunk.view_of()[n - SEAM..n].to_vec() }
+    let cursor = a.term.cursor()
+    if !(config.CURSOR is .Block) && cursor.shape is .Block && !cursor.blink {
+        let asked = a.block || std.bytes.find(a.chunk, 0, n, b"\x1b[2 q") < n
+        a.block = asks_block(a.chunk.view_of()[0..if asked { n } else { 0 }]) ?? asks_block(seam) ?? a.block
+    }
+}
+
+fn asks_block(bytes: [u8]) -> Option<bool> {
+    let end = bytes.len()
+    while std.bytes.rfind_byte(bytes[0..end], '\x1b') is .Some(at) {
+        let rest = bytes[at..]
+        if std.bytes.starts_with(rest, b"\x1b[2 q") { return .Some(true) }
+        for reset in ["\x1b[0 q", "\x1b[ q", "\x1b[!p", "\x1bc", "\x1b[?1049l"] { if std.bytes.starts_with(rest, std.bytes.of_str(reset)) { return .Some(false) } }
+        end = at
+    }
+    .None
 }
 
 fn copy(mut w: Window, primary: bool, encoded: [u8]) {
@@ -602,7 +639,7 @@ fn App.read(mut a: App, mut w: Window, ready: i16) needs { std.sys.Fs, std.sys.S
         }
         a.copy_long(mut w, n.to_u64())
         a.feed(mut w, n.to_u64())
-        a.answer(mut w, false)
+        drop_pictures(mut a.term)
         total += n.to_u64()
         if n.to_u64() < FULL_READ {
             if total < READ_SIZE && std.perf.now_ns() - a.read_at > FLOOD_GAP_NS { break }
@@ -616,15 +653,19 @@ fn App.read(mut a: App, mut w: Window, ready: i16) needs { std.sys.Fs, std.sys.S
     a.flush()
 }
 
-/// Runs a second after something was drawn, at most once per second and never in a flood: returns
-/// every page that can be rebuilt or reread.
+fn App.trim(mut a: App) {
+    a.trim_at = .None
+    while a.term.compress_cold_scrollback(COMPRESS_PAGES).has_more {}
+    let _ = std.mem.trim_heap()
+}
+
+/// Runs once the screen has been still for a second: returns every page that can be rebuilt or reread.
 fn App.rest(mut a: App) needs { Sys, std.sys.Fs, std.Unsafe } {
     a.idle_at = .None
     a.screen.rest()
     if a.screen.gpu.len() == 0 { a.grid.rest(mut a.glyphs) }
     a.images.rest()
-    while a.term.compress_cold_scrollback(COMPRESS_PAGES).has_more {}
-    let _ = std.mem.trim_heap()
+    a.trim()
     give_back()
 }
 
@@ -632,11 +673,11 @@ fn App.current_overlay(a: App) -> Overlay {
     let cursor = a.term.cursor()
     let row = cursor.row + a.term.viewport_offset()
     let visible = cursor.visible && a.term.modes().cursor_visible && row < a.grid.rows
-    let shape: u32 = if !visible { 0 } else if !a.focused { 4 } else {
-        match cursor.shape { .Block => 1, .Underline => 2, .Bar => 3 }
+    let shape: u8 = if !visible { 0 } else if !a.focused { 4 } else {
+        match if cursor.shape is .Block && !cursor.blink && !a.block { config.CURSOR } else { cursor.shape } { .Block => 1, .Underline => 2, .Bar => 3 }
     }
     let o = Overlay {
-        cursor_row: row, cursor_col: std.num.min(cursor.col, a.grid.cols - 1), cursor_shape: shape,
+        cursor_row: std.num.min(row, a.grid.rows - 1).to_u16(), cursor_col: std.num.min(cursor.col, a.grid.cols - 1).to_u16(), cursor_shape: shape,
         sel_first: 0, sel_last: 0, selected: false,
     }
     let .Some(sel) = a.term.selection() else { return o }
@@ -645,8 +686,8 @@ fn App.current_overlay(a: App) -> Overlay {
     let end = top + a.grid.rows * a.grid.cols
     if range.1 < top || range.0 >= end { return o }
     o.selected = true
-    o.sel_first = range.0.saturating_sub(top)
-    o.sel_last = std.num.min(range.1, end - 1) - top
+    o.sel_first = range.0.saturating_sub(top).to_u32()
+    o.sel_last = (std.num.min(range.1, end - 1) - top).to_u32()
     o
 }
 
@@ -744,29 +785,33 @@ fn App.render(mut a: App, mut w: Window, fonts: [text.font.Face], maps: [[u8]]) 
     a.images.sync(a.term, mut a.grid, a.glyphs.size, top)
     let next = a.current_overlay()
     let old = a.overlay
-    let slot = a.grid.slot(next.cursor_row % a.grid.rows)
+    let slot = a.grid.slot(next.cursor_row.to_u64())
     if slot != a.old_slot || next.cursor_col != old.cursor_col || next.cursor_shape != old.cursor_shape {
-        if a.old_slot < a.grid.rows { a.grid.dirty[a.old_slot] = true }
-        a.grid.dirty[slot] = true
+        if a.old_slot < a.grid.rows { a.grid.touch_cell(a.old_slot, old.cursor_col.to_u64()) }
+        a.grid.touch_cell(slot, next.cursor_col.to_u64())
         a.old_slot = slot
     }
     if (old.selected || next.selected) && a.grid.moved {
         a.grid.touch(0, a.grid.rows)
     } else if next != old {
         for o in [old, next] {
-            if o.selected { a.grid.touch(o.sel_first / a.grid.cols, std.num.min(o.sel_last / a.grid.cols + 1, a.grid.rows)) }
+            if o.selected { a.grid.touch(o.sel_first.to_u64() / a.grid.cols, std.num.min(o.sel_last.to_u64() / a.grid.cols + 1, a.grid.rows)) }
         }
     }
     a.overlay = next
     a.dirty = false
-    if !a.grid.moved && !a.grid.dirty.contains(true) { return }
+    if !a.grid.moved && !a.grid.changed() {
+        a.idle_at = .Some(std.perf.now_ns() + IDLE_NS)
+        if a.fed > FLOOD_BYTES { a.trim_at = a.idle_at }
+        return
+    }
     if a.screen.draw(mut w, mut a.grid, mut a.glyphs, mut a.images, a.term, a.overlay)? {
         a.frame_due = false
-        if a.fed > FLOOD_BYTES { a.idle_at = .None }
-        a.fed = 0
         let first = a.drawn_at == 0
         a.drawn_at = std.perf.now_ns()
-        if a.idle_at is .None { a.idle_at = .Some(a.drawn_at + IDLE_NS) }
+        a.idle_at = .Some(a.drawn_at + IDLE_NS)
+        if a.fed > FLOOD_BYTES { a.trim_at = a.idle_at }
+        a.fed = 0
         if first { give_back() }
     } else {
         a.dirty = true

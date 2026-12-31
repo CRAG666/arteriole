@@ -1,11 +1,12 @@
 /// Software painter over shared memory: works on any machine, with or without a usable GPU.
 namespace arteriole
 
-const BLENDS: u64 = 64
-const BLEND_SIZE: u64 = 768
-/// Finished letters kept for the next time they appear in the same colours: a power of two.
-const STAMPS: u64 = 128
-const STAMP_BITS: u32 = 7
+const CURVE_BITS: u32 = 4
+const CURVES: u64 = 16
+const CURVE_SIZE: u64 = 256
+/// Finished letters kept for the next time they appear in the same colours. All go when they are too many.
+const STAMPS: u64 = 512
+const HEAD_BITS: u32 = 10
 /// With more new glyphs than this in a frame, every stamp is dropped instead of looked up.
 const FEW_CHANGES: u64 = 16
 const ENCODE_STEPS: u64 = 16384
@@ -20,18 +21,25 @@ const XRGB8888: u32 = 1
 /// 2 underline, 3 bar, 4 hollow. A selection is a range of cell indexes.
 @derive(Copy, Eq)
 pub struct Overlay {
-    pub cursor_row: u64
-    pub cursor_col: u64
-    pub cursor_shape: u32
-    pub sel_first: u64
-    pub sel_last: u64
+    pub cursor_row: u16
+    pub cursor_col: u16
+    pub cursor_shape: u8
+    pub sel_first: u32
+    pub sel_last: u32
     pub selected: bool
 }
 
 /// An image of the whole window at offset `at` of the pool. The background is transparent and lies on
 /// a surface of its own, so rows without text take no memory. `shown` is the version of each row it
 /// holds, and `ink` how many pixels of it are painted; everything else is zero.
-struct Frame { buffer: u32, at: u64, busy: bool, shown: Vec<u64>, ink: Vec<u64> }
+///
+/// By slot, `painted` is the version last painted and `stale` the columns that changed since.
+struct Frame { buffer: u32, at: u64, busy: bool, shown: Vec<u64>, ink: Vec<u16>, painted: Vec<u64>, stale: Vec<Span> }
+
+/// A finished letter: the cell it shows and the shape and colour of the cursor on it, 0 without one.
+/// `next` is the one after it with the same hash.
+@derive(Copy)
+struct Stamp { cell: Cell, cursor: u32, next: u32 }
 
 pub struct Painter {
     /// The second one is used only when the compositor still reads the first.
@@ -39,11 +47,11 @@ pub struct Painter {
     last: u64
     /// Bytes of the pool each frame can scroll through.
     room: u64
-    /// By slot; every change gets a new number.
+    /// By slot; every change gets a new number, which 32 bits would run out of in two weeks.
     versions: Vec<u64>
     count: u64
     /// Painted width of each row on the screen.
-    seen: Vec<u64>
+    seen: Vec<u16>
     under: u32
     under_sub: u32
     under_viewport: u32
@@ -54,24 +62,31 @@ pub struct Painter {
     map_size: u64
     width: u64
     height: u64
+    /// Bytes from one line of pixels to the next.
+    stride: u64
     to_linear: Vec<f32>
     encode: Vec<u8>
-    blend_keys: Vec<u64>
-    blends: Vec<u8>
-    stamp_keys: Vec<u64>
-    stamps: Vec<u32>
+    curve_keys: Vec<u64>
+    curves: Vec<f32>
+    stamps: Vec<Stamp>
+    stamp_pixels: Vec<u32>
+    /// Where the letters waiting to be printed are in `stamp_pixels`.
+    line: Vec<u32>
+    /// By hash, the last stamp made.
+    heads: Vec<u32>
+    /// A row with pictures, put together before it is printed.
     band: Vec<u32>
     pool: u32
     /// By channel and value: the opacity a colour needs over the background.
     need: Vec<u8>
-    /// By channel and opacity: what the background adds by itself.
-    through: Vec<u8>
+    /// By opacity: what the background adds by itself, a byte for each channel.
+    through: Vec<u32>
 }
 
 fn linear_of(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
 fn srgb_of(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 } }
 
-fn Frame.new() -> Frame { Frame { buffer: 0, at: 0, busy: false, shown: [], ink: [] } }
+fn Frame.new() -> Frame { Frame { buffer: 0, at: 0, busy: false, shown: [], ink: [], painted: [], stale: [] } }
 
 pub fn Painter.new() -> Painter {
     let to_linear: Vec<f32> = []
@@ -80,44 +95,51 @@ pub fn Painter.new() -> Painter {
     for i in 0..ENCODE_STEPS { encode.push((srgb_of(i.to_f32() / (ENCODE_STEPS - 1).to_f32()) * 255.0 + 0.5).to_u8()) }
     Painter {
         frames: [Frame.new(), Frame.new()], last: 0, room: 0, versions: [], count: 0, seen: [], under: 0, under_sub: 0, under_viewport: 0,
-        no_input: 0, backdrop: 0, backdrop_color: 0, map: 0, map_size: 0, width: 0, height: 0, to_linear, encode,
-        blend_keys: Vec.filled(BLENDS, std.u64.MAX), blends: Vec.filled(BLENDS * BLEND_SIZE, 0), stamp_keys: [], stamps: [], band: [], pool: 0, need: [], through: [],
+        no_input: 0, backdrop: 0, backdrop_color: 0, map: 0, map_size: 0, width: 0, height: 0, stride: 0, to_linear, encode,
+        curve_keys: Vec.filled(CURVES, std.u64.MAX), curves: Vec.filled(CURVES * CURVE_SIZE, 0.0), stamps: [], stamp_pixels: [], line: [], heads: [], band: [], pool: 0, need: [], through: [],
     }
 }
 
-/// Returns the offset of the coverage-to-colour table for a pair, so a pixel is three lookups.
-/// Same formula as `shaders/cells.comp`.
-fn Painter.blend(mut p: Painter, fg: u32, bg: u32) -> u64 {
+fn Painter.linear(p: Painter, color: u32) -> [f32; 3] {
+    [p.to_linear[(color >> 16 & 255).to_u64()], p.to_linear[(color >> 8 & 255).to_u64()], p.to_linear[(color & 255).to_u64()]]
+}
+
+fn luma(c: [f32; 3]) -> f32 { c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722 }
+
+/// Returns where the opacities for each coverage of a pair of colours are. Same formula as
+/// `shaders/cells.comp`.
+fn Painter.curve(mut p: Painter, fg: u32, bg: u32) -> u64 {
     let key = (fg.to_u64() << 24) | bg.to_u64()
-    let at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58
-    if p.blend_keys[at] == key { return at * BLEND_SIZE }
-    p.blend_keys[at] = key
-    let f: [f32; 3] = [0.0; 3]
-    let b: [f32; 3] = [0.0; 3]
-    for c in 0..3u64 {
-        let shift = (16 - c * 8).to_u32()
-        f[c] = p.to_linear[((fg >> shift) & 255).to_u64()]
-        b[c] = p.to_linear[((bg >> shift) & 255).to_u64()]
-    }
-    let luma_f = f[0] * 0.2126 + f[1] * 0.7152 + f[2] * 0.0722
-    let luma_b = b[0] * 0.2126 + b[1] * 0.7152 + b[2] * 0.0722
+    let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - CURVE_BITS)
+    let first = slot * CURVE_SIZE
+    if p.curve_keys[slot] == key { return first }
+    p.curve_keys[slot] = key
+    let luma_f = luma(p.linear(fg))
+    let luma_b = luma(p.linear(bg))
     let seen_f = srgb_of(luma_f) * 255.0
     let seen_b = srgb_of(luma_b) * 255.0
     let contrast = luma_f - luma_b
-    let steps = (ENCODE_STEPS - 1).to_f32()
-    for i in 0..256u64 {
-        let k = i.to_f32() / 255.0
+    let base: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    for part in 0..CURVE_SIZE / 8 {
+        let i = part * 8
+        let k = (std.simd.f32x8.from_array(base) + std.simd.f32x8.splat(i.to_f32())) / std.simd.f32x8.splat(255.0)
         if std.f32.abs(contrast) > 0.001 {
-            let seen = seen_b + (seen_f - seen_b) * k
-            let low = std.num.min(seen.to_u64(), 254)
-            let light = p.to_linear[low] + (p.to_linear[low + 1] - p.to_linear[low]) * (seen - low.to_f32())
-            k = std.num.clamp((light - luma_b) / contrast, 0.0, 1.0)
+            let seen = std.simd.f32x8.splat(seen_b) + std.simd.f32x8.splat(seen_f - seen_b) * k
+            let low = std.simd.u32x8.min(std.simd.f32x8.to_u32(seen), std.simd.u32x8.splat(254))
+            let from: [f32; 8] = [0.0; 8]
+            let to: [f32; 8] = [0.0; 8]
+            let steps = std.simd.u32x8.to_array(low)
+            for j in 0..8u64 {
+                from[j] = p.to_linear[steps[j].to_u64()]
+                to[j] = p.to_linear[steps[j].to_u64() + 1]
+            }
+            let start = std.simd.f32x8.from_array(from)
+            let light = start + (std.simd.f32x8.from_array(to) - start) * (seen - std.simd.u32x8.to_f32(low))
+            k = std.simd.f32x8.clamp((light - std.simd.f32x8.splat(luma_b)) / std.simd.f32x8.splat(contrast), 0.0, 1.0)
         }
-        for c in 0..3u64 {
-            p.blends[at * BLEND_SIZE + c * 256 + i] = p.encode[((b[c] + (f[c] - b[c]) * k) * steps + 0.5).to_u64()]
-        }
+        std.simd.f32x8.store_slice(k, mut p.curves, first + i)
     }
-    at * BLEND_SIZE
+    first
 }
 
 fn Painter.drop_pool(mut p: Painter, mut w: Window) needs { Sys } {
@@ -169,6 +191,13 @@ fn Painter.pixel(mut p: Painter, mut w: Window, color: u32, format: u32) -> u32 
     buffer
 }
 
+/// Lines of more than a page start at one, if that adds little, so where nothing is written takes no memory.
+fn stride_of(width: u64) -> u64 {
+    let line = width * 4
+    let whole = (line + PAGE - 1) / PAGE * PAGE
+    if line > PAGE && whole - line <= line / 8 { whole } else { line }
+}
+
 pub fn Painter.resize(mut p: Painter, mut w: Window, g: Grid) needs { Sys, std.Unsafe } fails { HostError } {
     let size = w.pixels()
     if p.under == 0 { p.open_under(mut w) }
@@ -181,8 +210,9 @@ pub fn Painter.resize(mut p: Painter, mut w: Window, g: Grid) needs { Sys, std.U
     p.width = size.0.to_u64()
     p.height = size.1.to_u64()
     p.versions = Vec.filled(g.rows, 0)
-    p.seen = Vec.filled(g.rows, p.width)
-    let bytes = p.width * p.height * 4
+    p.seen = Vec.filled(g.rows, p.width.to_u16())
+    p.stride = stride_of(p.width)
+    let bytes = p.stride * p.height
     if bytes * 2 > POOL_LIMIT { fail HostError { what: "the window is too large" } }
     p.room = std.num.min(bytes * TRAVEL, POOL_LIMIT / 2) / PAGE * PAGE
     p.map_size = p.room * 2
@@ -199,10 +229,12 @@ pub fn Painter.resize(mut p: Painter, mut w: Window, g: Grid) needs { Sys, std.U
 /// Makes a frame blank and gives its memory back.
 fn Painter.empty(mut p: Painter, at: u64) needs { Sys } {
     let _ = Sys.madvise(p.map + at * p.room, p.room, MADV_REMOVE)
-    let line = p.width * 4
+    let line = p.stride
     p.frames[at].at = at * p.room + (p.room - line * p.height) / 2 / line * line
     p.frames[at].shown = Vec.filled(p.seen.len(), 0)
     p.frames[at].ink = Vec.filled(p.seen.len(), 0)
+    p.frames[at].painted = Vec.filled(p.seen.len(), 0)
+    p.frames[at].stale = Vec.filled(p.seen.len(), UNCHANGED)
 }
 
 /// Gives back the pixels the compositor has already copied.
@@ -210,14 +242,23 @@ pub fn Painter.rest(mut p: Painter) needs { Sys } {
     if p.map == 0 { return }
     for i in 0..2u64 { if !p.frames[i].busy { p.empty(i) } }
     p.band = []
-    p.stamp_keys = []
     p.stamps = []
-    p.blend_keys = Vec.filled(BLENDS, std.u64.MAX)
-    p.blends = Vec.filled(BLENDS * BLEND_SIZE, 0)
+    p.stamp_pixels = []
+    p.line = []
+    p.heads = []
+    p.curve_keys = Vec.filled(CURVES, std.u64.MAX)
+    p.curves = Vec.filled(CURVES * CURVE_SIZE, 0.0)
 }
 
 pub fn Painter.released(mut p: Painter, id: u32) {
     for i in 0..2u64 { if p.frames[i].buffer == id { p.frames[i].busy = false } }
+}
+
+/// Asks for the memory of some lines at once, not with a fault for each page. An old kernel refuses and
+/// they come one by one.
+fn Painter.populate(p: Painter, at: u64, lines: u64) needs { Sys } {
+    let first = at / PAGE * PAGE
+    let _ = Sys.madvise(first, at + lines * p.stride - first, MADV_POPULATE_WRITE)
 }
 
 /// Zeroes part of the pool, returning every page that is wholly inside.
@@ -237,18 +278,18 @@ fn Painter.wipe(p: Painter, from: u64, to: u64) needs { Sys } {
 fn Painter.follow(mut p: Painter, at: u64, g: Grid, h: u64) needs { Sys } {
     let f = p.frames[at].at
     let row = 0
-    while row < g.rows && g.dirty[g.slot(row)] { row += 1 }
+    while row < g.rows && g.dirty[g.slot(row)].to > 0 { row += 1 }
     if row == g.rows { return }
     let version = p.versions[g.slot(row)]
     if p.frames[at].shown[row] == version { return }
     let old: u64 = 0
     while old < g.rows && p.frames[at].shown[old] != version { old += 1 }
     if old == g.rows { return }
-    let line = p.width * 4
+    let line = p.stride
     let step = h * line
     let first = f + g.top * line
     let shown: Vec<u64> = Vec.filled(g.rows, 0)
-    let ink: Vec<u64> = Vec.filled(g.rows, 0)
+    let ink: Vec<u16> = Vec.filled(g.rows, 0)
     let up = old > row
     let by = if up { old - row } else { row - old }
     let start = at * p.room
@@ -276,14 +317,14 @@ fn Painter.follow(mut p: Painter, at: u64, g: Grid, h: u64) needs { Sys } {
 }
 
 /// Columns a row needs, counting the cursor and the selection.
-fn reach(g: Grid, o: Overlay, sprites: [Sprite], size: CellSize, row: u64) -> u64 {
+fn reach(g: Grid, o: Overlay, images: Images, size: CellSize, row: u64) -> u64 {
     let first = row * g.cols
-    let cols = g.used[g.slot(row)]
-    if o.cursor_shape != 0 && o.cursor_row == row { cols = std.num.max(cols, o.cursor_col + 1) }
-    if o.selected && o.sel_first < first + g.cols && o.sel_last >= first {
-        cols = std.num.max(cols, std.num.min(o.sel_last - first + 1, g.cols))
+    let cols = g.used[g.slot(row)].to_u64()
+    if o.cursor_shape != 0 && o.cursor_row.to_u64() == row { cols = std.num.max(cols, o.cursor_col.to_u64() + 1) }
+    if o.selected && o.sel_first.to_u64() < first + g.cols && o.sel_last.to_u64() >= first {
+        cols = std.num.max(cols, std.num.min(o.sel_last.to_u64() - first + 1, g.cols))
     }
-    for s in sprites { if s.on_row(size, row) { cols = std.num.max(cols, (s.right + size.w - 1) / size.w) } }
+    for i in images.on_row(row) { cols = std.num.max(cols, (images.sprites[i.to_u64()].right.to_u64() + size.w - 1) / size.w) }
     cols
 }
 
@@ -298,7 +339,7 @@ pub fn Painter.draw(mut p: Painter, mut w: Window, g: Grid, glyphs: Glyphs, mut 
         let old = p.backdrop
         p.backdrop = p.pixel(mut w, g.bg, XRGB8888)?
         p.backdrop_color = g.bg
-        p.stamp_keys = []
+        p.heads = []
         p.need.clear()
         p.through.clear()
         for i in 0..768u64 {
@@ -306,7 +347,10 @@ pub fn Painter.draw(mut p: Painter, mut w: Window, g: Grid, glyphs: Glyphs, mut 
             let value = (i % 256).to_f32()
             let opacity = if value < back { (back - value) / back } else { (value - back) / std.num.max(255.0 - back, 1.0) }
             p.need.push(std.f32.ceil(opacity * 255.0).to_u8())
-            p.through.push(std.f32.ceil(back * (255.0 - value) / 255.0 - 0.5).to_u8())
+        }
+        for i in 0..256u64 {
+            let rest = 255.0 - i.to_f32()
+            p.through.push(added(channel(g.bg, 0), rest) | added(channel(g.bg, 1), rest) << 8 | added(channel(g.bg, 2), rest) << 16)
         }
         w.send(p.under, 1, [p.backdrop, 0, 0])
         w.send(p.under, 9, [0, 0, 1, 1])
@@ -314,87 +358,158 @@ pub fn Painter.draw(mut p: Painter, mut w: Window, g: Grid, glyphs: Glyphs, mut 
         if old != 0 { w.send(old, 0, []) }
     }
     for slot in 0..g.rows {
-        if g.dirty[slot] {
+        if g.dirty[slot].to > 0 {
             p.count += 1
             p.versions[slot] = p.count
+            for i in 0..2u64 { p.frames[i].stale[slot] = p.frames[i].stale[slot].join(g.dirty[slot]) }
         }
     }
     p.forget_stamps(glyphs)
     p.follow(at, g, size.h)
-    let origin = p.map + p.frames[at].at + g.top * p.width * 4
-    let bands: Vec<(u32, u32, u32)> = []
+    let origin = p.map + p.frames[at].at + g.top * p.stride
+    let areas: Vec<Area> = []
     for row in 0..g.rows {
         let slot = g.slot(row)
-        let cols = reach(g, o, images.sprites, size, row)
+        let cols = reach(g, o, images, size, row)
         let ink = if cols > 0 { g.left + cols * size.w } else { 0 }
         if p.frames[at].shown[row] != p.versions[slot] {
-            let stride = std.num.max(ink, p.frames[at].ink[row])
-            if stride > 0 { p.paint_row(g, glyphs, mut images, t, o, origin + row * size.h * p.width * 4, stride, slot) }
+            let to = origin + row * size.h * p.stride
+            if p.frames[at].shown[row] == 0 && p.stride - std.num.min(ink * 4, p.stride) < PAGE { p.populate(to, size.h) }
+            let known = p.frames[at].shown[row] != 0 && p.frames[at].shown[row] == p.frames[at].painted[slot]
+            let span = if known { p.frames[at].stale[slot] } else { Span { from: 0, to: cols.to_u16() } }
+            if ink > 0 { p.paint_row(g, glyphs, mut images, t, o, to, ink, slot, Span { from: span.from, to: std.num.min(span.to, cols.to_u16()) }) }
+            let old = p.frames[at].ink[row].to_u64()
+            if old > ink { for y in 0..size.h { let _ = Sys.fill(to + y * p.stride + ink * 4, 0, (old - ink) * 4) } }
             p.frames[at].shown[row] = p.versions[slot]
-            p.frames[at].ink[row] = ink
+            p.frames[at].painted[slot] = p.versions[slot]
+            p.frames[at].stale[slot] = UNCHANGED
+            p.frames[at].ink[row] = ink.to_u16()
         }
-        if !g.dirty[slot] && !g.moved { continue }
-        let wide = std.num.max(ink, p.seen[row]).to_u32()
-        p.seen[row] = ink
-        if wide == 0 { continue }
-        let top = (g.top + row * size.h).to_u32()
-        let n = bands.len()
-        if n > 0 && bands[n - 1].0 + bands[n - 1].1 == top {
-            bands[n - 1].1 += size.h.to_u32()
-            bands[n - 1].2 = std.num.max(bands[n - 1].2, wide)
-        } else {
-            bands.push((top, size.h.to_u32(), wide))
+        let wide = std.num.max(ink, p.seen[row].to_u64())
+        p.seen[row] = ink.to_u16()
+        let span = if g.moved { Span { from: 0, to: g.cols.to_u16() } } else { g.dirty[slot] }
+        if span.to == 0 { continue }
+        let left = if span.from == 0 { 0 } else { g.left + span.from.to_u64() * size.w }
+        let right = std.num.min(g.left + span.to.to_u64() * size.w, wide)
+        if left < right {
+            add_area(mut areas, Area { x: left.to_u32(), y: (g.top + row * size.h).to_u32(), w: (right - left).to_u32(), h: size.h.to_u32() })
         }
     }
-    let line = (p.width * 4).to_u32()
+    let line = p.stride.to_u32()
     if p.frames[at].buffer != 0 { w.send(p.frames[at].buffer, 0, []) }
     p.frames[at].buffer = w.new_id(.Buffer)
     p.frames[at].busy = true
     w.send(p.pool, 0, [p.frames[at].buffer, p.frames[at].at.to_u32(), p.width.to_u32(), p.height.to_u32(), line, ARGB8888])
-    w.present(p.frames[at].buffer, bands)
+    w.present(p.frames[at].buffer, areas)
     true
 }
 
-/// Paints the grid row in `slot` at address `to`, `stride` pixels wide.
-fn Painter.paint_row(mut p: Painter, g: Grid, glyphs: Glyphs, mut images: Images, t: vt.Terminal, o: Overlay, to: u64, stride: u64, slot: u64) needs { Sys } {
-    let size = glyphs.size
-    p.band = Vec.filled(size.h * stride, 0)
-    let row = g.row(slot)
-    let cols = std.num.min(stride.saturating_sub(g.left) / size.w, g.cols)
-    let pictured = false
-    for i in 0..images.sprites.len() {
-        if images.sprites[i].on_row(size, row) {
-            pictured = true
-            images.fetch(t, images.sprites[i].picture)
+/// Copies letters side by side from `pixels`, a line of pixels at a time so memory is written in order.
+/// The last vector of a letter overlaps the one before it.
+@export("arteriole_print")
+pub fn print(mut to: [u32], line: u64, wide: u64, high: u64, letters: [u32], pixels: [u32]) {
+    for y in 0..high {
+        for i in 0..letters.len() {
+            let at = y * line + i * wide
+            let from = letters[i].to_u64() + y * wide
+            if wide < 8 {
+                for x in 0..wide { to[at + x] = pixels[from + x] }
+                continue
+            }
+            let x: u64 = 0
+            while x < wide {
+                let step = std.num.min(x, wide - 8)
+                std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(pixels, from + step), mut to, at + step)
+                x += 8
+            }
         }
     }
-    if pictured {
-        for col in 0..cols { p.fill(stride, g.left + col * size.w, size, shade(g, resolve(g, o, row, col).bg)) }
-        p.paint_sprites(images, true, size, stride, g.left, row)
+}
+
+/// Paints the columns `span` of the grid row in `slot` at address `to`, `wide` pixels across. Pictures need them all.
+fn Painter.paint_row(mut p: Painter, g: Grid, glyphs: Glyphs, mut images: Images, t: vt.Terminal, o: Overlay, to: u64, wide: u64, slot: u64, span: Span) needs { Sys } {
+    let size = glyphs.size
+    let row = g.row(slot)
+    let cols = std.num.min((wide - g.left) / size.w, g.cols)
+    for n in 0..images.on_row(row).len() {
+        let sprite = images.on_row(row)[n].to_u64()
+        images.fetch(t, images.sprites[sprite].picture.to_u64())
     }
+    if images.on_row(row).len() == 0 {
+        if span.from < span.to { p.paint_text(g, glyphs, o, to + g.left * 4, row, span) }
+        return
+    }
+    if p.band.len() != size.h * wide { p.band = Vec.filled(size.h * wide, 0) }
+    for col in 0..cols {
+        let back = shade(g, resolve(g, o, row, col).bg)
+        for y in 0..size.h { for x in 0..size.w { p.band[y * wide + g.left + col * size.w + x] = back } }
+    }
+    p.paint_sprites(images, true, size, wide, g.left, row)
     for col in 0..cols {
         let c = resolve(g, o, row, col)
         let x = g.left + col * size.w
-        if pictured {
-            if c.glyph != 0 { p.overprint(glyphs, c, g.bg, stride, x) }
-        } else if c.glyph != 0 {
-            p.paint_glyph(glyphs, c, g.bg, stride, x)
-        } else if c.bg != g.bg {
-            p.fill(stride, x, size, shade(g, c.bg))
+        if c.glyph != 0 { p.overprint(glyphs, c, g.bg, wide, x) }
+        if c.deco != 0 { paint_lines(mut p.band, size, c.deco, wide, x) }
+    }
+    p.paint_sprites(images, false, size, wide, g.left, row)
+    if cursor_at(g, o, row, o.cursor_col.to_u64()) != 0 && o.cursor_col.to_u64() < cols {
+        paint_cursor(mut p.band, size, o.cursor_shape.to_u32(), g.cursor, wide, g.left + o.cursor_col.to_u64() * size.w)
+    }
+    Sys.print(to, (size.h - 1) * (p.stride / 4) + wide, p.stride / 4, wide, size.h, [0], p.band)
+}
+
+/// Paints part of a row of letters; `to` is where its first column is.
+fn Painter.paint_text(mut p: Painter, g: Grid, glyphs: Glyphs, o: Overlay, to: u64, row: u64, span: Span) needs { Sys } {
+    let size = glyphs.size
+    let first = span.from.to_u64()
+    p.line.clear()
+    for col in span.from.to_u64()..span.to.to_u64() {
+        let c = resolve(g, o, row, col)
+        let cursor = cursor_at(g, o, row, col)
+        let mix = (c.glyph.to_u64() << 32 | c.fg.to_u64()) ^ (c.bg.to_u64() << 40 | c.deco.to_u64()) ^ cursor.to_u64() << 16
+        let bucket = mix.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - HEAD_BITS)
+        let at = p.heads[bucket]
+        while at != NONE && (p.stamps[at.to_u64()].cell != c || p.stamps[at.to_u64()].cursor != cursor) { at = p.stamps[at.to_u64()].next }
+        if at == NONE {
+            if p.stamps.len() == STAMPS {
+                p.print_line(size, to + first * size.w * 4)
+                first = col
+                p.drop_stamps()
+            }
+            at = p.stamps.len().to_u32()
+            p.stamps.push(Stamp { cell: c, cursor, next: p.heads[bucket] })
+            p.heads[bucket] = at
+            p.stamp(glyphs, c, g.bg)
+            let from = at.to_u64() * size.w * size.h
+            if c.deco != 0 { paint_lines(mut p.stamp_pixels.slice_mut(from, from + size.w * size.h), size, c.deco, size.w, 0) }
+            if cursor != 0 { paint_cursor(mut p.stamp_pixels.slice_mut(from, from + size.w * size.h), size, cursor >> 24, g.cursor, size.w, 0) }
         }
-        if c.deco != 0 { p.paint_lines(size, c.deco, stride, x) }
+        p.line.push(at * (size.w * size.h).to_u32())
     }
-    if pictured { p.paint_sprites(images, false, size, stride, g.left, row) }
-    if o.cursor_shape > 1 && row == o.cursor_row && o.cursor_col < cols {
-        p.paint_cursor(size, o.cursor_shape, g.cursor, stride, g.left + o.cursor_col * size.w)
-    }
-    for y in 0..size.h {
-        let _ = Sys.copy_words(to + y * p.width * 4, p.band.view_of()[y * stride..(y + 1) * stride], stride * 4)
-    }
+    p.print_line(size, to + first * size.w * 4)
+}
+
+fn Painter.print_line(mut p: Painter, size: CellSize, to: u64) needs { Sys } {
+    let line = p.stride / 4
+    Sys.print(to, (size.h - 1) * line + p.line.len() * size.w, line, size.w, size.h, p.line, p.stamp_pixels)
+    p.line.clear()
+}
+
+fn Painter.drop_stamps(mut p: Painter) {
+    p.stamps.clear()
+    p.stamp_pixels.clear()
+    p.heads = Vec.filled(1 << HEAD_BITS.to_u64(), NONE)
+}
+
+/// The cursor drawn on top of a cell; a block changes the colours of the cell instead.
+fn cursor_at(g: Grid, o: Overlay, row: u64, col: u64) -> u32 {
+    if o.cursor_shape > 1 && row == o.cursor_row.to_u64() && col == o.cursor_col.to_u64() { o.cursor_shape.to_u32() << 24 | g.cursor } else { 0 }
 }
 
 /// The background shows through where a cell has its colour.
 fn shade(g: Grid, bg: u32) -> u32 { if bg == g.bg { 0 } else { OPAQUE | bg } }
+
+fn added(back: f32, rest: f32) -> u32 { std.f32.ceil(back * rest / 255.0 - 0.5).to_u32() }
 
 fn channel(color: u32, c: u64) -> f32 { ((color >> (c * 8).to_u32()) & 255).to_f32() }
 
@@ -405,10 +520,10 @@ fn Painter.lifted(p: Painter, out: u32) -> u32 {
     let green = (out >> 8 & 255).to_u64()
     let red = (out >> 16 & 255).to_u64()
     let a = std.num.max(p.need[blue], std.num.max(p.need[256 + green], p.need[512 + red]))
-    let at = a.to_u64()
-    let b = std.num.min(blue.to_u32().saturating_sub(p.through[at].to_u32()), a.to_u32())
-    let g = std.num.min(green.to_u32().saturating_sub(p.through[256 + at].to_u32()), a.to_u32())
-    let r = std.num.min(red.to_u32().saturating_sub(p.through[512 + at].to_u32()), a.to_u32())
+    let through = p.through[a.to_u64()]
+    let b = std.num.min(blue.to_u32().saturating_sub(through & 255), a.to_u32())
+    let g = std.num.min(green.to_u32().saturating_sub(through >> 8 & 255), a.to_u32())
+    let r = std.num.min(red.to_u32().saturating_sub(through >> 16), a.to_u32())
     a.to_u32() << 24 | r << 16 | g << 8 | b
 }
 
@@ -416,29 +531,30 @@ fn Painter.lifted(p: Painter, out: u32) -> u32 {
 fn resolve(g: Grid, o: Overlay, row: u64, col: u64) -> Cell {
     let c = g.cells[g.slot(row) * g.cols + col]
     let index = row * g.cols + col
-    if o.selected && index >= o.sel_first && index <= o.sel_last {
+    if o.selected && index >= o.sel_first.to_u64() && index <= o.sel_last.to_u64() {
         c.fg = g.selected_text
         c.bg = g.selection
     }
-    if o.cursor_shape == 1 && row == o.cursor_row && col == o.cursor_col {
+    if o.cursor_shape == 1 && row == o.cursor_row.to_u64() && col == o.cursor_col.to_u64() {
         c.fg = g.bg
         c.bg = g.cursor
     }
     c
 }
 
-fn Sprite.on_row(s: Sprite, size: CellSize, row: u64) -> bool { s.top < (row + 1) * size.h && s.bottom > row * size.h }
-
 fn Painter.paint_sprites(mut p: Painter, images: Images, under: bool, size: CellSize, stride: u64, pad: u64, row: u64) {
-    for s in images.sprites {
-        if (s.z < 0) != under || images.pictures[s.picture].pixels.len() == 0 { continue }
-        let right = std.num.min(s.right, stride - pad)
-        for i in 0..size.h {
-            let y = row * size.h + i
-            if y < s.top || y >= s.bottom || s.left >= right { continue }
-            let first = (y.to_i64() - s.y).to_u64() * s.look.wide + (s.left.to_i64() - s.x).to_u64()
-            let from = images.pictures[s.picture].pixels.view_of()[first..first + right - s.left]
-            let to = p.band.slice_mut(i * stride + pad + s.left, i * stride + pad + right)
+    for n in images.on_row(row) {
+        let s = images.sprites[n.to_u64()]
+        let wide = s.look.wide.to_u64()
+        let left = s.left.to_u64()
+        let right = std.num.min(s.right.to_u64(), stride - pad)
+        let pixels = images.pictures[s.picture.to_u64()].pixels.view_of()
+        if (s.z < 0) != under || pixels.len() == 0 || left >= right { continue }
+        for y in std.num.max(row * size.h, s.top.to_u64())..std.num.min((row + 1) * size.h, s.bottom.to_u64()) {
+            let first = (y.to_i64() - s.y.to_i64()).to_u64() * wide + (left.to_i64() - s.x.to_i64()).to_u64()
+            let from = pixels[first..first + right - left]
+            let line = (y - row * size.h) * stride + pad
+            let to = p.band.slice_mut(line + left, line + right)
             for x in 0..from.len() { to[x] = over(to[x], from[x]) }
         }
     }
@@ -470,64 +586,78 @@ fn Painter.overprint(mut p: Painter, glyphs: Glyphs, c: Cell, bg: u32, stride: u
     }
 }
 
-fn Painter.fill(mut p: Painter, stride: u64, left: u64, size: CellSize, color: u32) {
-    for y in 0..size.h {
-        let span = p.band.slice_mut(y * stride + left, y * stride + left + size.w)
-        for i in 0..span.len() { span[i] = color }
-    }
-}
-
 /// Drops the letters whose slot of the atlas holds another glyph now.
 fn Painter.forget_stamps(mut p: Painter, glyphs: Glyphs) {
-    let words = glyphs.size.w * glyphs.size.h
-    if p.stamp_keys.len() == 0 || p.stamps.len() != STAMPS * words || glyphs.changed.len() > FEW_CHANGES || glyphs.changed.contains(0) {
-        p.stamp_keys = Vec.filled(STAMPS, std.u64.MAX)
-        if p.stamps.len() != STAMPS * words { p.stamps = Vec.filled(STAMPS * words, 0) }
+    if p.heads.len() == 0 || glyphs.changed.len() > FEW_CHANGES || glyphs.changed.contains(0) {
+        p.drop_stamps()
         return
     }
     if glyphs.changed.len() == 0 { return }
-    for key in mut p.stamp_keys { if glyphs.changed.contains((key & 0xFFFF).to_u32()) { key = std.u64.MAX } }
+    for s in mut p.stamps { if glyphs.changed.contains(s.cell.glyph & 0xFFFF) { s.cell.glyph = std.u32.MAX } }
 }
 
-fn Painter.paint_glyph(mut p: Painter, glyphs: Glyphs, c: Cell, bg: u32, stride: u64, x: u64) {
-    let size = glyphs.size
-    let key = (c.glyph & 0xFFFF).to_u64() | c.fg.to_u64() << 16 | c.bg.to_u64() << 40
-    let at = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - STAMP_BITS)
-    let from = at * size.w * size.h
-    if p.stamp_keys[at] != key {
-        p.stamp_keys[at] = key
-        p.stamp(glyphs, c, bg, from)
-    }
-    for y in 0..size.h {
-        let line = p.stamps.view_of()[from + y * size.w..from + (y + 1) * size.w]
-        let to = p.band.slice_mut(y * stride + x, y * stride + x + size.w)
-        for i in 0..line.len() { to[i] = line[i] }
-    }
-}
-
-/// Puts a glyph in its colours at `from` of the stamps.
-fn Painter.stamp(mut p: Painter, glyphs: Glyphs, c: Cell, bg: u32, from: u64) {
+/// Adds a glyph in its colours to the stamp pixels.
+fn Painter.stamp(mut p: Painter, glyphs: Glyphs, c: Cell, bg: u32) {
     let words = glyphs.size.w * glyphs.size.h
     let tile = (c.glyph & 0xFFFF).to_u64() * words
-    let color = c.glyph & COLOR_GLYPH != 0
-    let at = if color { 0 } else { p.blend(c.fg, c.bg) }
-    let clear = c.bg == bg
-    let back = if clear { 0 } else { OPAQUE | c.bg }
-    for i in 0..words {
-        let t = glyphs.atlas[tile + i]
-        p.stamps[from + i] = if t == 0 {
-            back
-        } else if color {
-            over(back, t)
-        } else if t & 0xFF_FFFF == 0xFF_FFFF {
-            OPAQUE | c.fg
-        } else {
-            let out = (p.blends[at + (t & 255).to_u64()].to_u32() << 16)
-                | (p.blends[at + 256 + ((t >> 8) & 255).to_u64()].to_u32() << 8)
-                | p.blends[at + 512 + ((t >> 16) & 255).to_u64()].to_u32()
-            if clear { p.lifted(out) } else { OPAQUE | out }
-        }
+    let back = if c.bg == bg { 0 } else { OPAQUE | c.bg }
+    let first = p.stamp_pixels.len()
+    p.stamp_pixels.append_copy(Vec.filled(words, back))
+    if c.glyph == 0 { return }
+    if c.glyph & COLOR_GLYPH != 0 {
+        for i in 0..words { p.stamp_pixels[first + i] = over(back, glyphs.atlas[tile + i]) }
+        return
     }
+    let curve = p.curve(c.fg, c.bg)
+    let from = p.linear(c.bg)
+    let to = p.linear(c.fg)
+    let i: u64 = 0
+    while i < words {
+        let n = std.num.min(words - i, 8)
+        let t: [u32; 8] = [0; 8]
+        for j in 0..n { t[j] = glyphs.atlas[tile + i + j] }
+        let texels = std.simd.u32x8.from_array(t)
+        if std.simd.u32x8.reduce_max(texels) != 0 {
+            let out = p.tint(t, curve, from, to, c.bg == bg)
+            let cover = texels & std.simd.u32x8.splat(0xFF_FFFF)
+            out = std.simd.u32x8.select(cover == std.simd.u32x8.splat(0xFF_FFFF), std.simd.u32x8.splat(OPAQUE | c.fg), out)
+            let done = std.simd.u32x8.to_array(std.simd.u32x8.select(texels == std.simd.u32x8.splat(0), std.simd.u32x8.splat(back), out))
+            for j in 0..n { p.stamp_pixels[first + i + j] = done[j] }
+        }
+        i += 8
+    }
+}
+
+/// The colours of 8 pixels of a letter; `clear` ones let the window's background through, as in `lifted`.
+fn Painter.tint(p: Painter, t: [u32; 8], curve: u64, from: [f32; 3], to: [f32; 3], clear: bool) -> simd<u32, 8> {
+    let out = std.simd.u32x8.splat(0)
+    let need: [u32; 8] = [0; 8]
+    let steps = std.simd.f32x8.splat((ENCODE_STEPS - 1).to_f32())
+    for c in 0..3u64 {
+        let k: [f32; 8] = [0.0; 8]
+        for j in 0..8u64 { k[j] = p.curves[curve + (t[j] >> (c * 8).to_u32() & 255).to_u64()] }
+        let light = std.simd.f32x8.splat(from[c]) + std.simd.f32x8.splat(to[c] - from[c]) * std.simd.f32x8.from_array(k)
+        let at = std.simd.u32x8.to_array(std.simd.f32x8.to_u32(light * steps + std.simd.f32x8.splat(0.5)))
+        let shown: [u32; 8] = [0; 8]
+        for j in 0..8u64 {
+            let value = p.encode[at[j].to_u64()]
+            shown[j] = value.to_u32()
+            if clear { need[j] = std.num.max(need[j], p.need[(2 - c) * 256 + value.to_u64()].to_u32()) }
+        }
+        out = out | std.simd.u32x8.from_array(shown) << std.simd.u32x8.splat((16 - c * 8).to_u32())
+    }
+    if !clear { return out | std.simd.u32x8.splat(OPAQUE) }
+    let through: [u32; 8] = [0; 8]
+    for j in 0..8u64 { through[j] = p.through[need[j].to_u64()] }
+    let a = std.simd.u32x8.from_array(need)
+    let less = std.simd.u32x8.from_array(through)
+    let lifted = a << std.simd.u32x8.splat(24)
+    for c in 0..3u32 {
+        let shift = std.simd.u32x8.splat(c * 8)
+        let low = std.simd.u32x8.splat(255)
+        lifted = lifted | std.simd.u32x8.min(std.simd.u32x8.sat_sub(out >> shift & low, less >> shift & low), a) << shift
+    }
+    lifted
 }
 
 /// Puts a premultiplied ABGR texel over a premultiplied ARGB pixel.
@@ -539,19 +669,19 @@ fn over(back: u32, t: u32) -> u32 {
     (((t >> 24) + (back >> 24) * keep / 255) << 24) | (r << 16) | (g << 8) | b
 }
 
-fn Painter.paint_lines(mut p: Painter, size: CellSize, deco: u32, stride: u64, left: u64) {
+fn paint_lines(mut to: [u32], size: CellSize, deco: u32, stride: u64, left: u64) {
     for y in 0..size.h {
         let solid = (deco & DECO_STRIKE != 0 && y >= size.strike_y && y < size.strike_y + size.thick)
             || (deco & DECO_OVERLINE != 0 && y < size.thick)
         for x in 0..size.w {
             let k = if solid { 1.0 } else { lined((deco >> 24) & 7, x, y, size) }
             let at = y * stride + left + x
-            if k > 0.0 { p.band[at] = mix(p.band[at], OPAQUE | deco, k) }
+            if k > 0.0 { to[at] = mix(to[at], OPAQUE | deco, k) }
         }
     }
 }
 
-fn Painter.paint_cursor(mut p: Painter, size: CellSize, shape: u32, color: u32, stride: u64, left: u64) {
+fn paint_cursor(mut to: [u32], size: CellSize, shape: u32, color: u32, stride: u64, left: u64) {
     let t = size.thick
     for y in 0..size.h {
         for x in 0..size.w {
@@ -560,7 +690,7 @@ fn Painter.paint_cursor(mut p: Painter, size: CellSize, shape: u32, color: u32, 
                 3 => x < 2 * t,
                 _ => x < t || x + t >= size.w || y < t || y + t >= size.h,
             }
-            if edge { p.band[y * stride + left + x] = OPAQUE | color }
+            if edge { to[y * stride + left + x] = OPAQUE | color }
         }
     }
 }

@@ -17,8 +17,16 @@ pub struct Theme {
     pub colors: [u32; 18]
 }
 
-@repr(C) @derive(Copy)
+@repr(C) @derive(Copy, Eq)
 pub struct Cell { pub glyph: u32, pub fg: u32, pub bg: u32, pub deco: u32 }
+
+/// Columns `from..to` that changed; none when `to` is 0.
+@derive(Copy, Eq)
+pub struct Span { pub from: u16, pub to: u16 }
+
+pub const UNCHANGED: Span = Span { from: std.u16.MAX, to: 0 }
+
+pub fn Span.join(a: Span, b: Span) -> Span { Span { from: std.num.min(a.from, b.from), to: std.num.max(a.to, b.to) } }
 
 pub struct Grid {
     pub cols: u64
@@ -33,8 +41,8 @@ pub struct Grid {
     pub selection: u32
     pub selected_text: u32
     /// By slot, like `used`: a row that only moves stays clean.
-    pub dirty: Vec<bool>
-    pub used: Vec<u64>
+    pub dirty: Vec<Span>
+    pub used: Vec<u16>
     pub moved: bool
     /// Pixels from the window's corner to the first cell.
     pub left: u64
@@ -77,23 +85,40 @@ pub fn Grid.reset(mut g: Grid, rows: u64, cols: u64) {
     g.base = 0
     g.cells = blank_cells(rows * cols)
     g.keys = Vec.filled(rows, vt.RowKey.new(vt.RowId.new(std.u64.MAX), vt.RowGen.new(0)))
-    g.dirty = Vec.filled(rows, true)
-    g.used = Vec.filled(rows, cols)
+    g.dirty = Vec.filled(rows, Span { from: 0, to: cols.to_u16() })
+    g.used = Vec.filled(rows, cols.to_u16())
 }
 
-pub fn Grid.touch(mut g: Grid, top: u64, bottom: u64) { for row in top..bottom { g.dirty[g.slot(row)] = true } }
+pub fn Grid.touch(mut g: Grid, top: u64, bottom: u64) { for row in top..bottom { g.dirty[g.slot(row)] = Span { from: 0, to: g.cols.to_u16() } } }
 
-/// Dirty rows joined into (top, height, width) pixel bands.
-pub fn Grid.damage(g: Grid, h: u64, wide: u32) -> Vec<(u32, u32, u32)> {
-    let bands: Vec<(u32, u32, u32)> = []
-    let row: u64 = 0
-    while row < g.rows {
-        let end = row
-        while end < g.rows && g.dirty[g.slot(end)] { end += 1 }
-        if end > row { bands.push(((g.top + row * h).to_u32(), ((end - row) * h).to_u32(), wide)) }
-        row = end + 1
+pub fn Grid.touch_cell(mut g: Grid, slot: u64, col: u64) { g.dirty[slot] = g.dirty[slot].join(Span { from: col.to_u16(), to: col.to_u16() + 1 }) }
+
+pub fn Grid.changed(g: Grid) -> bool {
+    for span in g.dirty { if span.to > 0 { return true } }
+    false
+}
+
+/// A part of the window in pixels.
+@derive(Copy)
+pub struct Area { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
+
+/// Adds a row's area, joined to the one above when they are as wide.
+pub fn add_area(mut list: Vec<Area>, a: Area) {
+    let n = list.len()
+    if n > 0 && list[n - 1].x == a.x && list[n - 1].w == a.w && list[n - 1].y + list[n - 1].h == a.y { list[n - 1].h += a.h } else { list.push(a) }
+}
+
+pub fn Grid.damage(g: Grid, size: CellSize) -> Vec<Area> {
+    let areas: Vec<Area> = []
+    for row in 0..g.rows {
+        let span = g.dirty[g.slot(row)]
+        if span.to == 0 { continue }
+        add_area(mut areas, Area {
+            x: (g.left + span.from.to_u64() * size.w).to_u32(), y: (g.top + row * size.h).to_u32(),
+            w: ((span.to - span.from).to_u64() * size.w).to_u32(), h: size.h.to_u32(),
+        })
     }
-    bands
+    areas
 }
 
 pub fn Grid.set_palette(mut g: Grid, p: vt.Palette) {
@@ -102,6 +127,7 @@ pub fn Grid.set_palette(mut g: Grid, p: vt.Palette) {
     g.fg = pack(p.get(.Foreground))
     g.bg = pack(p.get(.Background))
     g.cursor = pack(p.get(.Cursor))
+    g.touch(0, g.rows)
     for key in mut g.keys { key = vt.RowKey.new(vt.RowId.new(std.u64.MAX), vt.RowGen.new(0)) }
 }
 
@@ -146,8 +172,9 @@ pub fn Grid.sync(mut g: Grid, t: vt.Terminal, fonts: [text.font.Face], maps: [[u
         let changed = g.keys[slot] != key
         if changed || rested {
             g.keys[slot] = key
-            if alternate { g.build(t.alt, row, slot, fonts, mut glyphs) } else { g.build(t.primary, row, slot, fonts, mut glyphs) }
-            g.dirty[slot] = g.dirty[slot] || changed
+            let span = if alternate { g.build(t.alt, row, slot, fonts, mut glyphs) } else { g.build(t.primary, row, slot, fonts, mut glyphs) }
+            if rested { span = Span { from: 0, to: g.cols.to_u16() } }
+            if changed { g.dirty[slot] = g.dirty[slot].join(span) }
             glyphs.forget_fonts(maps, FONT_BATCH)
         }
     }
@@ -187,7 +214,8 @@ fn plain_like(c: vt.Cell, like: vt.Cell) -> u32 {
     if c.tag_bits() != like.tag_bits() || c.style_id() != like.style_id() || c.width_bits() != like.width_bits() { 0 } else { c.codepoint() }
 }
 
-fn Grid.build(mut g: Grid, s: vt.Screen, row: u64, slot: u64, fonts: [text.font.Face], mut glyphs: Glyphs) {
+/// Fills a row and returns what changed in it.
+fn Grid.build(mut g: Grid, s: vt.Screen, row: u64, slot: u64, fonts: [text.font.Face], mut glyphs: Glyphs) -> Span {
     let at = s.pages.locate(s.viewport_abs_row(row))
     let page = at.page_id.to_u64()
     let last_style: u32 = 0xFFFF_FFFF
@@ -195,7 +223,8 @@ fn Grid.build(mut g: Grid, s: vt.Screen, row: u64, slot: u64, fonts: [text.font.
     let font_style: u64 = 0
     let lead: Vec<u32> = [32]
     let lead_cells: u64 = 1
-    let used: u64 = 0
+    let used: u16 = 0
+    let span = UNCHANGED
     let shape: (u64, u64) = (0, 0)
     let part: u64 = 0
     for col in 0..g.cols {
@@ -240,9 +269,14 @@ fn Grid.build(mut g: Grid, s: vt.Screen, row: u64, slot: u64, fonts: [text.font.
             if lead[0] > 32 && lead[0] != PLACEHOLDER { glyph = glyphs.acquire(fonts, lead, font_style, lead_cells, 0) }
         }
         let put = slot * g.cols + col
+        let cell = Cell { glyph, ..look }
         glyphs.release(g.cells[put].glyph)
-        g.cells[put] = Cell { glyph, ..look }
-        if glyph != 0 || look.bg != g.bg || look.deco != 0 { used = col + 1 }
+        if g.cells[put] != cell {
+            g.cells[put] = cell
+            span = span.join(Span { from: col.to_u16(), to: col.to_u16() + 1 })
+        }
+        if glyph != 0 || look.bg != g.bg || look.deco != 0 { used = col.to_u16() + 1 }
     }
     g.used[slot] = used
+    span
 }

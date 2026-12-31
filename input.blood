@@ -65,7 +65,7 @@ fn Window.on_pointer(mut w: Window, opcode: u32, body: [u8]) needs { Sys } {
         },
         3 => {
             w.serial = word(body, 0)
-            w.inputs.push(.Button { code: word(body, 2), pressed: word(body, 3) == 1, mods: w.mods() })
+            w.inputs.push(.Button { code: word(body, 2), pressed: word(body, 3) == 1, mods: w.keymap.key_mods() })
         },
         4 => if word(body, 1) == 0 && !w.wheel_exact { w.wheel += fixed(body, 2) / 15.0 },
         5 => {
@@ -95,11 +95,11 @@ fn Window.on_keyboard(mut w: Window, opcode: u32, body: [u8]) needs { Sys, std.U
         },
         3 => {
             w.serial = word(body, 0)
-            if w.state == 0 || word(body, 2) > std.u32.MAX - 8 { return }
+            if w.keymap.groups == 0 || word(body, 2) > std.u32.MAX - 8 { return }
             let key = word(body, 2) + 8
             if word(body, 3) != 0 {
                 w.press(key, .Press)
-                if w.repeat_rate > 0 && Sys.xkb_repeats(w.keymap, key) == 1 {
+                if w.repeat_rate > 0 && w.keymap.repeats(key) {
                     w.repeat = .Some(Repeat { key, due: std.perf.now_ns() + w.repeat_delay.to_u64() * 1_000_000 })
                 }
             } else {
@@ -107,8 +107,8 @@ fn Window.on_keyboard(mut w: Window, opcode: u32, body: [u8]) needs { Sys, std.U
                 w.press(key, .Release)
             }
         },
-        4 => if w.state != 0 {
-            let _ = Sys.xkb_update(w.state, word(body, 1), word(body, 2), word(body, 3), 0, 0, word(body, 4))
+        4 => {
+            w.keymap.update(word(body, 1) | word(body, 2) | word(body, 3), word(body, 4))
         },
         5 => {
             w.repeat_rate = std.num.min(word(body, 0), REPEAT_LIMIT)
@@ -124,82 +124,22 @@ fn Window.on_keymap(mut w: Window, size: u64) needs { Sys, std.Unsafe } {
     let text = Sys.mmap(0, size, 1, 2, fd, 0)
     let _ = Sys.close(fd)
     if text == std.u64.MAX { return }
-    let keymap = Sys.xkb_keymap(w.xkb, text, 1, 0)
+    if Keymap.read(text) is .Some(keymap) { w.keymap = keymap }
     let _ = Sys.munmap(text, size)
-    if keymap == 0 { return }
-    if w.state != 0 { Sys.xkb_state_unref(w.state) }
-    if w.keymap != 0 { Sys.xkb_keymap_unref(w.keymap) }
-    w.keymap = keymap
-    w.state = Sys.xkb_state_new(keymap)
-}
-
-fn Window.level_char(w: Window, key: u32, level: u32) -> u32 needs { Sys, std.Unsafe } {
-    let syms: u64 = 0
-    let n = Sys.xkb_level_syms(w.keymap, key, Sys.xkb_layout(w.state, key), level, mut syms)
-    if n > 0 { Sys.xkb_sym_utf32(peek<u32>(syms)) } else { 0 }
-}
-
-fn Window.mod_active(w: Window, name: str) -> bool needs { Sys } {
-    Sys.xkb_mod_active(w.state, std.bytes.of_str(name), 8) == 1
-}
-
-pub fn Window.mods(w: Window) -> vt.KeyMods needs { Sys } {
-    if w.state == 0 { return vt.KeyMods {} }
-    vt.KeyMods {
-        shift: w.mod_active("Shift\0"),
-        ctrl: w.mod_active("Control\0"),
-        alt: w.mod_active("Mod1\0"),
-        super_key: w.mod_active("Mod4\0"),
-    }
-}
-
-fn utf8(bytes: [u8], n: i32) -> str {
-    if n <= 0 || n.to_u64() >= bytes.len() { return "" }
-    std.bytes.to_str(bytes[0..n.to_u64()]) ?? ""
-}
-
-/// Dead keys and Multi_key start a compose sequence; its table loads on first use only.
-fn Window.compose_text(mut w: Window, sym: u32) -> Option<str> needs { Sys } {
-    if w.compose == 0 {
-        let dead = (sym >= 0xFE50 && sym <= 0xFE93) || sym == 0xFF20
-        if !dead { return .None }
-        let table = Sys.compose_table(w.xkb, std.bytes.of_str("en_US.UTF-8\0"), 0)
-        if table == 0 { return .None }
-        w.compose = Sys.compose_state(table, 0)
-    }
-    if Sys.compose_feed(w.compose, sym) == 0 { return .None }
-    match Sys.compose_status(w.compose) {
-        1 => .Some(""),
-        2 => {
-            let buffer: Vec<u8> = Vec.filled(64, 0)
-            let n = Sys.compose_utf8(w.compose, mut buffer, 64)
-            Sys.compose_reset(w.compose)
-            .Some(utf8(buffer, n))
-        },
-        3 => {
-            Sys.compose_reset(w.compose)
-            .Some("")
-        },
-        _ => .None,
-    }
 }
 
 fn Window.press(mut w: Window, key: u32, action: vt.KeyAction) needs { Sys, std.Unsafe } {
-    let sym = Sys.xkb_sym(w.state, key)
-    let buffer: Vec<u8> = Vec.filled(64, 0)
-    let n = Sys.xkb_utf8(w.state, key, mut buffer, 64)
-    let text = utf8(buffer, n)
+    let sym = w.keymap.sym(key)
     if action is .Press {
-        if w.compose_text(sym) is .Some(composed) {
+        if w.compose.press(sym) is .Some(composed) {
             if composed.len() == 0 { return }
             w.inputs.push(.Key(KeyPress { sym: 0, action, mods: vt.KeyMods {}, text: composed.clone(), plain: 0, shifted: 0 }))
             return
         }
     }
-    let mods = vt.KeyMods { caps_lock: w.mod_active("Lock\0"), num_lock: w.mod_active("Mod2\0"), ..w.mods() }
-    let plain = w.level_char(key, 0)
-    let shifted = w.level_char(key, 1)
-    w.inputs.push(.Key(KeyPress { sym, action, mods, text, plain, shifted }))
+    w.inputs.push(.Key(KeyPress {
+        sym, action, mods: w.keymap.locks(), text: w.keymap.text(key), plain: w.keymap.char_at(key, 0), shifted: w.keymap.char_at(key, 1),
+    }))
 }
 
 /// The writing end stays blocking: it is shared with the program that sends the text, and most of
@@ -323,8 +263,8 @@ pub fn Window.wait(mut w: Window, pty: i32, pty_events: i16, extra: [i32; 2], de
 
 /// A window smaller than the smallest grid is drawn at that size and squeezed.
 pub fn Window.pixels(w: Window) -> (u32, u32) {
-    let width = std.f32.round(w.logical.0.to_f32() * w.scale).to_u32()
-    let height = std.f32.round(w.logical.1.to_f32() * w.scale).to_u32()
+    let width = std.num.min(std.f32.round(w.logical.0.to_f32() * w.scale).to_u32(), MAX_PIXEL_SIDE)
+    let height = std.num.min(std.f32.round(w.logical.1.to_f32() * w.scale).to_u32(), MAX_PIXEL_SIDE)
     (std.num.max(width, w.least.0), std.num.max(height, w.least.1))
 }
 
@@ -338,11 +278,11 @@ pub fn Window.set_title(mut w: Window, title: str) {
 }
 
 /// Attaches a finished buffer, reports the changed rows and asks for the next frame signal.
-pub fn Window.present(mut w: Window, buffer: u32, bands: [(u32, u32, u32)]) {
+pub fn Window.present(mut w: Window, buffer: u32, areas: [Area]) {
     let done = w.new_id(.FrameDone)
     w.send(w.surface, 3, [done])
     w.send(w.surface, 1, [buffer, 0, 0])
-    for band in bands { w.send(w.surface, 9, [0, band.0, band.2, band.1]) }
+    for a in areas { w.send(w.surface, 9, [a.x, a.y, a.w, a.h]) }
     w.send(w.viewport, 2, [w.logical.0, w.logical.1])
     w.send(w.surface, 6, [])
 }
@@ -371,7 +311,7 @@ pub fn Window.open(title: str, class: str) -> Window needs { Sys, std.Unsafe, st
         surface: 0, toplevel: 0, xdg: 0, viewport: 0, pointer: 0, keyboard: 0, cursor_shape: 0,
         data_device: 0, primary_device: 0, scale: 1.0, least: (0, 0), logical: (0, 0), pending: (0, 0), configured: false,
         closed: false, error: "", serial: 0, pointer_x: 0.0, pointer_y: 0.0, wheel: 0.0, wheel_exact: false,
-        xkb: Sys.xkb_context_new(0), keymap: 0, state: 0, compose: 0, repeat_rate: 25, repeat_delay: 400,
+        keymap: Keymap.new(), compose: Compose.new(), repeat_rate: 25, repeat_delay: 400,
         repeat: .None, offers: [], clip_offer: 0, primary_offer: 0, clip_source: 0, primary_source: 0,
         clip_text: [], primary_text: [], paste_fd: -1, paste: [], sends: [], inputs: [], entered: 0, pointer_hidden: false,
         formats: 0, formats_size: 0, gpu: 0, linear: false, dmabuf_version: 0,

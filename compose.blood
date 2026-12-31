@@ -1,0 +1,96 @@
+/// Dead keys and Multi_key. The sequences that start with one are read when it is first pressed and
+/// stay sorted, so each key after it is two binary searches.
+namespace arteriole
+
+/// Everything that can follow `first`. Sequence `i` is `keys[key_ends[i - 1]..key_ends[i]]`, like its text.
+struct Sequences { first: u32, keys: Vec<u32>, key_ends: Vec<u32>, texts: Vec<u8>, text_ends: Vec<u32> }
+
+pub struct Compose {
+    known: Vec<Sequences>
+    /// The one being typed: which list, what part of it still fits and how many keys came.
+    list: u64
+    low: u64
+    high: u64
+    typed: u64
+}
+
+pub fn Compose.new() -> Compose { Compose { known: [], list: 0, low: 0, high: 0, typed: 0 } }
+
+fn is_dead(sym: u32) -> bool { (sym >= 0xFE50 && sym <= 0xFE93) || sym == 0xFF20 }
+
+fn is_modifier(sym: u32) -> bool {
+    (sym >= 0xFFE1 && sym <= 0xFFEE) || (sym >= 0xFE01 && sym <= 0xFE13) || sym == 0xFF7E || sym == 0xFF7F
+}
+
+fn start_of(ends: [u32], i: u64) -> u64 { if i == 0 { 0 } else { ends[i - 1].to_u64() } }
+
+fn Sequences.read(first: u32) -> Sequences needs { Sys, std.Unsafe } {
+    let s = Sequences { first, keys: [], key_ends: [], texts: [], text_ends: [] }
+    let library = Sys.xkb_context_new(0)
+    if library == 0 { return s }
+    let table = Sys.compose_table(library, std.bytes.of_str("en_US.UTF-8\0"), 0)
+    Sys.xkb_context_unref(library)
+    if table == 0 { return s }
+    let all = Sys.compose_all(table)
+    let entry = Sys.compose_next(all)
+    while entry != 0 {
+        let count: u64 = 0
+        let at = Sys.compose_keys(entry, mut count)
+        if peek<u32>(at) == first {
+            for i in 1..count { s.keys.push(peek<u32>(at + i * 4)) }
+            s.key_ends.push(s.keys.len().to_u32())
+            let text = Sys.compose_text(entry)
+            while peek<u8>(text) != 0 {
+                s.texts.push(peek<u8>(text))
+                text += 1
+            }
+            s.text_ends.push(s.texts.len().to_u32())
+        }
+        entry = Sys.compose_next(all)
+    }
+    Sys.compose_all_free(all)
+    Sys.compose_table_unref(table)
+    s
+}
+
+/// The first sequence from `from` on whose key number `typed` is `sym` or more, or more than it if `after`.
+fn Compose.bound(c: Compose, from: u64, sym: u32, after: bool) -> u64 {
+    let s = c.known[c.list]
+    let low = from
+    let high = c.high
+    while low < high {
+        let middle = (low + high) / 2
+        let key = s.keys[start_of(s.key_ends, middle) + c.typed]
+        if key < sym || (after && key == sym) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Takes a key. `.None` means it is not part of a sequence; an empty text, that the sequence goes on or
+/// that nothing starts that way.
+pub fn Compose.press(mut c: Compose, sym: u32) -> Option<str> needs { Sys, std.Unsafe } {
+    if is_modifier(sym) { return .None }
+    if c.high == 0 {
+        if !is_dead(sym) { return .None }
+        c.list = 0
+        while c.list < c.known.len() && c.known[c.list].first != sym { c.list += 1 }
+        if c.list == c.known.len() { c.known.push(Sequences.read(sym)) }
+        c.low = 0
+        c.high = c.known[c.list].key_ends.len()
+        c.typed = 0
+        if c.high == 0 { return .None }
+    } else {
+        let low = c.bound(c.low, sym, false)
+        c.high = c.bound(low, sym, true)
+        c.low = low
+        c.typed += 1
+        if low == c.high {
+            c.high = 0
+            return .Some("")
+        }
+    }
+    let s = c.known[c.list]
+    if s.key_ends[c.low].to_u64() - start_of(s.key_ends, c.low) > c.typed { return .Some("") }
+    c.high = 0
+    .Some(std.bytes.to_str(s.texts.view_of()[start_of(s.text_ends, c.low)..s.text_ends[c.low].to_u64()]) ?? "")
+}

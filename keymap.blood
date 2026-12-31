@@ -1,0 +1,234 @@
+/// The keyboard as tables of a few KB, filled once from xkbcommon, whose own copy takes 120 KB.
+namespace arteriole
+
+const SHIFT: u32 = 1
+const LOCK: u32 = 2
+const CONTROL: u32 = 4
+const ALT: u32 = 8
+const NUM: u32 = 16
+const SUPER: u32 = 64
+const REAL_MODS: u32 = 8
+const MODS_LIMIT: u32 = 12
+const MASKS_LIMIT: u64 = 64
+/// The last code Linux gives to a key, moved like all of them in a keymap.
+const LAST_KEY: u32 = 0x2FF + 8
+const LEVELS_LIMIT: u32 = 256
+
+const LEVEL: u16 = 0x3FFF
+const LOCK_USED: u16 = 0x4000
+const CONTROL_USED: u16 = 0x8000
+/// Marks a level with several symbols: how many in bits 16 to 30, where they are below.
+const SEVERAL: u32 = 0x8000_0000
+
+@derive(Copy)
+struct KeyRows { first: u16, count: u8, repeats: bool }
+/// The symbols of a key in one layout, one for each level.
+@derive(Copy)
+struct KeyRow { kind: u16, levels: u16, symbols: u32 }
+/// The modifiers that choose the level. `cells` has a level for each combination of them from `first`
+/// on, and whether that uses up Lock and Control.
+@derive(Copy)
+struct KeyKind { mask: u32, first: u32 }
+
+pub struct Keymap {
+    lowest: u32
+    groups: u32
+    keys: Vec<KeyRows>
+    /// By key and group, which of its layouts a key uses.
+    routes: Vec<u8>
+    rows: Vec<KeyRow>
+    kinds: Vec<KeyKind>
+    cells: Vec<u16>
+    symbols: Vec<u32>
+    /// What each virtual modifier stands for.
+    virtuals: Vec<u32>
+    mods: u32
+    group: u32
+}
+
+pub fn Keymap.new() -> Keymap {
+    Keymap { lowest: 0, groups: 0, keys: [], routes: [], rows: [], kinds: [], cells: [], symbols: [], virtuals: [], mods: 0, group: 0 }
+}
+
+/// Reads a keymap; `text` ends in zero. One that is wrong gives `.None`.
+pub fn Keymap.read(text: u64) -> Option<Keymap> needs { Sys, std.Unsafe } {
+    let library = Sys.xkb_context_new(0)
+    if library == 0 { return .None }
+    let source = Sys.xkb_keymap(library, text, 1, 0)
+    Sys.xkb_context_unref(library)
+    if source == 0 { return .None }
+    let state = Sys.xkb_state_new(source)
+    let k = Keymap.new()
+    k.groups = Sys.xkb_layouts(source)
+    k.lowest = Sys.xkb_lowest(source)
+    for bit in REAL_MODS..std.num.max(Sys.xkb_mod_count(source), REAL_MODS) {
+        let _ = Sys.xkb_update(state, 1 << bit, 0, 0, 0, 0, 0)
+        k.virtuals.push(Sys.xkb_mods(state, 8))
+    }
+    let masks: Vec<Vec<u32>> = []
+    for key in k.lowest..std.num.min(Sys.xkb_highest(source), LAST_KEY) + 1 {
+        let count = Sys.xkb_key_layouts(source, key)
+        k.keys.push(KeyRows { first: k.rows.len().to_u16(), count: count.to_u8(), repeats: Sys.xkb_repeats(source, key) == 1 })
+        for group in 0..k.groups {
+            let _ = Sys.xkb_update(state, 0, 0, 0, 0, 0, group)
+            k.routes.push(if count > 0 { Sys.xkb_layout(state, key).to_u8() } else { 0 })
+        }
+        for layout in 0..count { k.add_row(source, state, key, layout, mut masks) }
+    }
+    Sys.xkb_state_unref(state)
+    Sys.xkb_keymap_unref(source)
+    k.keys = k.keys.clone()
+    k.routes = k.routes.clone()
+    k.rows = k.rows.clone()
+    k.cells = k.cells.clone()
+    k.symbols = k.symbols.clone()
+    .Some(k)
+}
+
+/// Keys whose levels need the same modifiers share a kind: `masks` has what tells each one apart.
+fn Keymap.add_row(mut k: Keymap, source: u64, state: u64, key: u32, layout: u32, mut masks: Vec<Vec<u32>>) needs { Sys, std.Unsafe } {
+    let group: u32 = 0
+    let first = (key - k.lowest).to_u64() * k.groups.to_u64()
+    while group < k.groups && k.routes[first + group.to_u64()].to_u32() != layout { group += 1 }
+    let _ = Sys.xkb_update(state, 0, 0, 0, 0, 0, group)
+    let mask = if group < k.groups { Sys.xkb_used_mods(state, key) } else { 0 }
+    let levels = std.num.min(Sys.xkb_levels(source, key, layout), LEVELS_LIMIT)
+    let own: Vec<u32> = [0]
+    for level in 0..levels {
+        let found: Vec<u32> = Vec.filled(MASKS_LIMIT, 0)
+        let n = Sys.xkb_level_mods(source, key, layout, level, mut found, MASKS_LIMIT)
+        own.push(n.to_u32())
+        for i in 0..n {
+            own.push(found[i])
+            mask |= found[i]
+        }
+    }
+    while mask.popcount() > MODS_LIMIT { mask &= mask - 1 }
+    own[0] = mask
+    let kind: u64 = 0
+    while kind < masks.len() && masks[kind] != own { kind += 1 }
+    if kind == masks.len() {
+        k.kinds.push(KeyKind { mask, first: k.cells.len().to_u32() })
+        let mods: u32 = 0
+        while true {
+            let _ = Sys.xkb_update(state, mods, 0, 0, 0, 0, group)
+            let used = Sys.xkb_used_mods(state, key)
+            k.cells.push((Sys.xkb_level(state, key, layout).to_u16() & LEVEL)
+                | (if used & LOCK != 0 { LOCK_USED } else { 0 }) | (if used & CONTROL != 0 { CONTROL_USED } else { 0 }))
+            if mods == mask { break }
+            mods = (mods | ~mask) + 1 & mask
+        }
+        masks.push(move own)
+    }
+    let at = k.symbols.len()
+    k.rows.push(KeyRow { kind: kind.to_u16(), levels: levels.to_u16(), symbols: at.to_u32() })
+    for _ in 0..levels { k.symbols.push(0) }
+    for level in 0..levels {
+        let list: u64 = 0
+        let n = Sys.xkb_level_syms(source, key, layout, level, mut list)
+        if n == 1 { k.symbols[at + level.to_u64()] = peek<u32>(list) }
+        if n < 2 || k.symbols.len() > 0xFFFF { continue }
+        k.symbols[at + level.to_u64()] = SEVERAL | n.to_u32() << 16 | k.symbols.len().to_u32()
+        for i in 0..n.to_u64() { k.symbols.push(peek<u32>(list + i * 4)) }
+    }
+}
+
+pub fn Keymap.update(mut k: Keymap, mods: u32, group: u32) {
+    k.mods = mods & 0xFF
+    for i in 0..k.virtuals.len() { if mods >> (REAL_MODS + i.to_u32()) & 1 == 1 { k.mods |= k.virtuals[i] } }
+    k.group = if k.groups == 0 { 0 } else { group % k.groups }
+}
+
+fn Keymap.key(k: Keymap, key: u32) -> KeyRows {
+    let at = key.wrapping_sub(k.lowest).to_u64()
+    if at < k.keys.len() { k.keys[at] } else { KeyRows { first: 0, count: 0, repeats: false } }
+}
+
+pub fn Keymap.repeats(k: Keymap, key: u32) -> bool { k.key(key).repeats }
+
+/// The row of the layout in use.
+fn Keymap.row(k: Keymap, key: u32) -> Option<KeyRow> {
+    let rows = k.key(key)
+    if rows.count == 0 { return .None }
+    let route = k.routes[(key - k.lowest).to_u64() * k.groups.to_u64() + k.group.to_u64()]
+    .Some(k.rows[rows.first.to_u64() + route.to_u64()])
+}
+
+fn Keymap.cell(k: Keymap, row: KeyRow) -> u16 {
+    let kind = k.kinds[row.kind.to_u64()]
+    let at: u32 = 0
+    let place: u32 = 0
+    let left = kind.mask
+    while left != 0 {
+        if k.mods & (left & left.wrapping_neg()) != 0 { at |= 1 << place }
+        place += 1
+        left &= left - 1
+    }
+    k.cells[(kind.first + at).to_u64()]
+}
+
+fn Keymap.symbol(k: Keymap, row: KeyRow, level: u32) -> u32 { if level < row.levels.to_u32() { k.symbols[(row.symbols + level).to_u64()] } else { 0 } }
+
+/// The symbol of a key, 0 when it has none or several.
+pub fn Keymap.sym(k: Keymap, key: u32) -> u32 needs { Sys } {
+    let .Some(row) = k.row(key) else { return 0 }
+    let cell = k.cell(row)
+    let sym = k.symbol(row, (cell & LEVEL).to_u32())
+    if sym & SEVERAL != 0 { return 0 }
+    if k.mods & LOCK != 0 && cell & LOCK_USED == 0 { Sys.xkb_upper(sym) } else { sym }
+}
+
+/// What a key writes. Control turns a letter into a control character and looks for a Latin one in the
+/// other layouts of the key.
+pub fn Keymap.text(k: Keymap, key: u32) -> str needs { Sys } {
+    let text = ""
+    let .Some(row) = k.row(key) else { return text }
+    let cell = k.cell(row)
+    let control = k.mods & CONTROL != 0 && cell & CONTROL_USED == 0
+    let lock = k.mods & LOCK != 0 && cell & LOCK_USED == 0
+    let sym = k.symbol(row, (cell & LEVEL).to_u32())
+    let list: Vec<u32> = []
+    if sym & SEVERAL != 0 {
+        let at = (sym & 0xFFFF).to_u64()
+        for i in at..at + (sym >> 16 & 0x7FFF).to_u64() { list.push(k.symbols[i]) }
+    } else {
+        if control && sym > 127 {
+            let rows = k.key(key)
+            for i in 0..rows.count.to_u64() {
+                let other = k.rows[rows.first.to_u64() + i]
+                let latin = k.symbol(other, (k.cell(other) & LEVEL).to_u32())
+                if latin != 0 && latin <= 127 {
+                    sym = latin
+                    break
+                }
+            }
+        }
+        list.push(sym)
+    }
+    for s in list {
+        let c = Sys.xkb_sym_utf32(if lock { Sys.xkb_upper(s) } else { s })
+        if c != 0 { let _ = text.push_scalar(c) }
+    }
+    if control && text.len() == 1 { return control_of(text) }
+    text
+}
+
+fn control_of(text: str) -> str {
+    let c = std.bytes.of_str(text)[0]
+    let out = if (c >= '@' && c < 127) || c == ' ' { c & 31 } else if c == '2' { 0 } else if c >= '3' && c <= '7' { c - '3' + 27 }
+        else if c == '8' { 127 } else if c == '/' { 31 } else { c }
+    std.bytes.to_str([out]) ?? ""
+}
+
+/// The character of a key at a level of the layout in use, without modifiers.
+pub fn Keymap.char_at(k: Keymap, key: u32, level: u32) -> u32 needs { Sys } {
+    let .Some(row) = k.row(key) else { return 0 }
+    let sym = k.symbol(row, level)
+    Sys.xkb_sym_utf32(if sym & SEVERAL != 0 { k.symbols[(sym & 0xFFFF).to_u64()] } else { sym })
+}
+
+pub fn Keymap.key_mods(k: Keymap) -> vt.KeyMods {
+    vt.KeyMods { shift: k.mods & SHIFT != 0, ctrl: k.mods & CONTROL != 0, alt: k.mods & ALT != 0, super_key: k.mods & SUPER != 0 }
+}
+
+pub fn Keymap.locks(k: Keymap) -> vt.KeyMods { vt.KeyMods { caps_lock: k.mods & LOCK != 0, num_lock: k.mods & NUM != 0, ..k.key_mods() } }

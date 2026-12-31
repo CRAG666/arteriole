@@ -1,0 +1,371 @@
+/// Mistakes terminals have made, each with the screen a correct one shows. Every input is given whole
+/// and byte by byte, because a program's output can be cut anywhere.
+namespace arteriole
+
+const ROWS: u64 = 5
+const COLS: u64 = 10
+
+/// The rows between bars, and the cursor from 1 like `ESC[6n` tells it.
+fn screen_of(t: vt.Terminal) -> str {
+    let out = ""
+    for row in 0..t.rows() { out.push("${t.row_text(row).trim_end()}|") }
+    "$out${t.cursor().row + 1};${t.cursor().col + 1}"
+}
+
+fn answers_of(mut t: vt.Terminal) -> str {
+    let events: Vec<vt.Event> = []
+    t.drain_events(mut events)
+    let out = std.bytes.Bytes.new()
+    for event in events { if event is .Reply(bytes) { out.push_bytes(bytes.view_of()) } }
+    std.Vec.into_str_lossy(out.view_of().to_vec())
+}
+
+fn fed(input: str, whole: bool) -> vt.Terminal {
+    let t = vt.Terminal.new(ROWS, COLS)
+    let bytes = std.bytes.of_str(input)
+    if whole { t.feed(bytes) } else { for i in 0..bytes.len() { t.feed(bytes[i..i + 1]) } }
+    t
+}
+
+/// Fails with everything that went wrong, not only the first.
+fn report(wrong: str) needs { std.test.Asserts } { if wrong.len() > 0 { std.test.fail_msg(wrong) } }
+
+fn difference(label: str, got: str, want: str) -> str { if got == want { "" } else { "\n$label\n  got  ${std.text.escape_term_hazards(got)}\n  want ${std.text.escape_term_hazards(want)}" } }
+
+fn shows(cases: [(str, str, str)]) needs { std.test.Asserts } {
+    let wrong = ""
+    for c in cases { for whole in [true, false] { wrong.push(difference(c.0, screen_of(fed(c.1, whole)), c.2)) } }
+    report(wrong)
+}
+
+fn answers(cases: [(str, str, str)]) needs { std.test.Asserts } {
+    let wrong = ""
+    for c in cases {
+        for whole in [true, false] {
+            let t = fed(c.1, whole)
+            wrong.push(difference(c.0, answers_of(mut t), c.2))
+        }
+    }
+    report(wrong)
+}
+
+test "last column" {
+    shows([
+        ("a full line does not wrap yet", "0123456789", "0123456789|||||1;10"),
+        ("nor leaves an empty line after it", "0123456789\r\nx", "0123456789|x||||2;2"),
+        ("the next letter wraps", "0123456789x", "0123456789|x||||2;2"),
+        ("backspace cancels the wrap", "0123456789\x08x", "01234567x9|||||1;10"),
+        ("moving cancels the wrap", "0123456789\x1b[Dx", "01234567x9|||||1;10"),
+        ("erasing to the end takes the last letter", "0123456789\x1b[K", "012345678|||||1;10"),
+        ("a tab stays", "0123456789\tx", "0123456789|x||||2;2"),
+        ("without wrap the last letter is replaced", "\x1b[?7l0123456789xyz", "012345678z|||||1;10"),
+        ("a saved cursor keeps the wrap", "0123456789\x1b7\x1b[3;1H\x1b8x", "0123456789|x||||2;2"),
+        ("wrapping on the last row scrolls", "\x1b[5;1H0123456789x", "|||0123456789|x|5;2"),
+        ("wrapping below the region does not scroll", "a\x1b[1;3r\x1b[5;1H0123456789xy", "a||||xy23456789|5;3"),
+    ])
+    answers([("the cursor is told on the last column", "0123456789\x1b[6n", "\x1b[1;10R")])
+}
+
+test "wide letters" {
+    shows([
+        ("one that does not fit goes to the next line", "012345678漢", "012345678|漢||||2;3"),
+        ("without wrap it is not split", "\x1b[?7l012345678漢", "012345678|||||1;10"),
+        ("writing on the left half erases the right one", "漢b\x1b[1;1Hx", "x b|||||1;2"),
+        ("writing on the right half erases the left one", "漢b\x1b[1;2Hx", " xb|||||1;3"),
+        ("deleting half of one leaves no half", "漢bc\x1b[1;1H\x1b[P", " bc|||||1;1"),
+        ("erasing half of one leaves no half", "a漢b\x1b[1;3H\x1b[X", "a  b|||||1;3"),
+        ("inserting pushes half out of the line", "01234567漢\x1b[1;1H\x1b[@", " 01234567|||||1;1"),
+        ("inserting inside one leaves no half", "漢b\x1b[1;2H\x1b[@", "   b|||||1;2"),
+        ("a wide one over two wide ones", "漢字\x1b[1;2H界", " 界|||||1;4"),
+        ("insert mode moves two columns", "ab\x1b[1;1H\x1b[4h漢", "漢ab|||||1;3"),
+    ])
+}
+
+test "marks and joined letters" {
+    shows([
+        ("a mark takes no column", "e\u{301}x", "e\u{301}x|||||1;3"),
+        ("a mark after a full line stays on it", "012345678e\u{301}x", "012345678e\u{301}|x||||2;2"),
+        ("a mark with nothing before it", "\u{301}x", "x|||||1;2"),
+        ("a joined family is one letter", "👨\u{200d}👩\u{200d}👧x", "👨\u{200d}👩\u{200d}👧x|||||1;4"),
+        ("a flag is one letter", "🇲🇽x", "🇲🇽x|||||1;4"),
+        ("a mark goes away with its letter", "e\u{301}\x1b[1;1Ho", "o|||||1;2"),
+    ])
+}
+
+test "tabs" {
+    shows([
+        ("a tab erases nothing", "abcdefghi\r\tx", "abcdefghx|||||1;10"),
+        ("a tab stops at the last column", "\t\t\tx", "         x|||||1;10"),
+        ("own stops", "\x1b[3g\x1b[1;4H\x1bH\r\tx", "   x|||||1;5"),
+        ("backwards", "\x1b[1;10H\x1b[Zx", "        x|||||1;10"),
+        ("backwards from the start", "\x1b[99Zx", "x|||||1;2"),
+        ("a reset brings the stops back", "\x1b[3g\x1bc\tx", "        x|||||1;10"),
+    ])
+}
+
+test "regions" {
+    let lines = "a\r\nb\r\nc\r\nd\r\ne"
+    shows([
+        ("a line feed at the bottom scrolls the region", "$lines\x1b[2;4r\x1b[4;1H\nx", "a|c|d|x|e|4;2"),
+        ("a line feed below the region does not scroll", "$lines\x1b[2;3r\x1b[5;1H\nx", "a|b|c|d|x|5;2"),
+        ("reverse index at the top scrolls the region", "$lines\x1b[2;4r\x1b[2;1H\x1bMx", "a|x|b|c|e|2;2"),
+        ("reverse index above the region does not scroll", "$lines\x1b[2;4r\x1b[1;1H\x1bMx", "x|b|c|d|e|1;2"),
+        ("inserting lines keeps what is below", "$lines\x1b[2;4r\x1b[2;1H\x1b[L", "a||b|c|e|2;1"),
+        ("inserting outside does nothing", "$lines\x1b[2;4r\x1b[5;1H\x1b[L", "a|b|c|d|e|5;1"),
+        ("deleting more lines than there are", "$lines\x1b[2;4r\x1b[2;1H\x1b[99M", "a||||e|2;1"),
+        ("setting it moves the cursor home", "$lines\x1b[2;4rx", "x|b|c|d|e|1;2"),
+        ("a region of one line is refused", "$lines\x1b[3;3r\x1b[5;1H\nx", "b|c|d|e|x|5;2"),
+        ("a region upside down is refused", "$lines\x1b[4;2r\x1b[5;1H\nx", "b|c|d|e|x|5;2"),
+        ("origin mode counts from the region", "$lines\x1b[2;4r\x1b[?6h\x1b[1;1Hx", "a|x|c|d|e|2;2"),
+        ("origin mode does not leave the region", "$lines\x1b[2;4r\x1b[?6h\x1b[99;1Hx", "a|b|c|x|e|4;2"),
+        ("a soft reset drops both", "$lines\x1b[2;4r\x1b[?6h\x1b[!p\x1b[5;1H\nx", "b|c|d|e|x|5;2"),
+        ("moving up stops at the region", "$lines\x1b[2;4r\x1b[3;1H\x1b[99Ax", "a|x|c|d|e|2;2"),
+        ("moving down stops at the region", "$lines\x1b[2;4r\x1b[3;1H\x1b[99Bx", "a|b|c|x|e|4;2"),
+        ("side margins", "$lines\x1b[?69h\x1b[3;5s\x1b[1;3H12345", "a 123|b 45|c|d|e|2;5"),
+    ])
+    answers([("the cursor is told from the region", "\x1b[2;4r\x1b[?6h\x1b[2;3H\x1b[6n", "\x1b[2;3R")])
+}
+
+test "editing" {
+    shows([
+        ("deleting more letters than there are", "abc\x1b[1;2H\x1b[99P", "a|||||1;2"),
+        ("inserting more than fit", "abc\x1b[1;2H\x1b[99@x", "ax|||||1;3"),
+        ("erasing does not move the rest", "abcd\x1b[1;2H\x1b[2X", "a  d|||||1;2"),
+        ("erasing the end of the screen", "a\r\nbcd\r\ne\x1b[2;2H\x1b[J", "a|b||||2;2"),
+        ("erasing the start of the screen", "a\r\nbcd\r\ne\x1b[2;2H\x1b[1J", "|  d|e|||2;2"),
+        ("erasing the start of the line includes the cursor", "abcd\x1b[1;2H\x1b[1K", "  cd|||||1;2"),
+        ("repeating the last letter", "a\x1b[3b", "aaaa|||||1;5"),
+        ("repeating wraps", "a\x1b[11b", "aaaaaaaaaa|aa||||2;3"),
+        ("repeating a wide one", "漢\x1b[2b", "漢漢漢|||||1;7"),
+        ("the test pattern fills the screen", "\x1b[2;3H\x1b#8", "EEEEEEEEEE|EEEEEEEEEE|EEEEEEEEEE|EEEEEEEEEE|EEEEEEEEEE|1;1"),
+        ("moving far stops at the edges", "\x1b[999;999Hx\x1b[999D\x1b[999Ay", "y||||         x|1;2"),
+        ("zero counts as one", "abc\x1b[0Dx\x1b[0;0Hy", "ybx|||||1;2"),
+    ])
+}
+
+test "bad sequences" {
+    shows([
+        ("an unknown one is not printed", "a\x1b[?9999z\x1b[>5;3!xb", "ab|||||1;3"),
+        ("a control inside acts and it goes on", "abc\x1b[2\x08Dx", "xbc|||||1;2"),
+        ("a line feed inside too", "a\x1b[\n2Cx", "a|   x||||2;5"),
+        ("cancel stops it", "a\x1b[3\x18Cb", "aCb|||||1;4"),
+        ("another escape starts over", "a\x1b[3\x1b[2Cb", "a  b|||||1;5"),
+        ("delete is ignored", "a\x7fb\x1b[\x7f2Cc", "ab  c|||||1;6"),
+        ("a number too large", "a\x1b[99999999999999999999Cb", "a        b|||||1;10"),
+        ("too many numbers", "a\x1b[${"1;".repeat(200)}mb", "ab|||||1;3"),
+        ("a title without end is not printed", "a\x1b]2;title\x1b[2Cb", "a  b|||||1;5"),
+        ("a title with the byte of the old end", "a\x1b]2;✜ ok\x07b", "ab|||||1;3"),
+        ("a device string is not printed", "a\x1bPzzz\x1b\\b", "ab|||||1;3"),
+        ("an application command is not printed", "a\x1b_hidden\x1b\\\x1b^hidden\x1b\\\x1bXhidden\x1b\\b", "ab|||||1;3"),
+    ])
+    for whole in [true, false] { std.test.assert_eq("title", fed("\x1b]2;✜ ok\x07", whole).title(), "✜ ok") }
+}
+
+fn decoded(bytes: [u8], whole: bool) -> str {
+    let t = vt.Terminal.new(ROWS, COLS)
+    if whole { t.feed(bytes) } else { for i in 0..bytes.len() { t.feed(bytes[i..i + 1]) } }
+    screen_of(t)
+}
+
+test "bad UTF-8" {
+    let cases: Vec<(str, Vec<u8>, str)> = [
+        ("a lone tail", b"a\x80b".to_vec(), "a\u{fffd}b|||||1;4"),
+        ("cut by a letter", b"\xe6\xbcb".to_vec(), "\u{fffd}b|||||1;3"),
+        ("cut by an escape", b"\xe6\xbc\x1b[Cb".to_vec(), "\u{fffd} b|||||1;4"),
+        ("too long for its value", b"\xc0\xafb".to_vec(), "\u{fffd}\u{fffd}b|||||1;4"),
+        ("a surrogate", b"\xed\xa0\x80b".to_vec(), "\u{fffd}\u{fffd}\u{fffd}b|||||1;5"),
+        ("past the last one", b"\xf4\x90\x80\x80b".to_vec(), "\u{fffd}\u{fffd}\u{fffd}\u{fffd}b|||||1;6"),
+        ("bytes that never appear", b"\xfe\xffb".to_vec(), "\u{fffd}\u{fffd}b|||||1;4"),
+    ]
+    let wrong = ""
+    for c in cases { for whole in [true, false] { wrong.push(difference(c.0, decoded(c.1.view_of(), whole), c.2)) } }
+    report(wrong)
+}
+
+test "two screens" {
+    shows([
+        ("leaving brings everything back", "abc\x1b[?1049hzzz\x1b[4;4Hq\x1b[?1049lx", "abcx|||||1;5"),
+        ("entering twice keeps the first cursor", "abc\x1b[?1049h\x1b[4;4H\x1b[?1049h\x1b[?1049lx", "abcx|||||1;5"),
+        ("leaving without entering", "abc\x1b[4;4H\x1b[?1049lx", "xbc|||||1;2"),
+        ("the other one starts empty", "abc\x1b[?1049hzzz\x1b[?1049l\x1b[?1049h", "|||||1;4"),
+        ("a reset goes back to the first", "abc\x1b[?1049h\x1bcx", "x|||||1;2"),
+    ])
+    let t = fed("a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[?1049h${"y\r\n".repeat(20)}\x1b[?1049l", true)
+    assert t.scrollback_len() == 1
+    std.test.assert_eq("history", t.scrollback_row_text(0).trim_end(), "a")
+}
+
+test "line drawing" {
+    shows([
+        ("the second set", "\x1b(0lqk\x1b(Bq", "┌─┐q|||||1;5"),
+        ("through shifts", "\x1b)0q\x0eq\x0fq", "q─q|||||1;4"),
+        ("saved with the cursor", "\x1b(0\x1b7\x1b(B\x1b8q", "─|||||1;2"),
+        ("a reset leaves it", "\x1b(0\x0e\x1bcq", "q|||||1;2"),
+    ])
+}
+
+test "history" {
+    let t = fed("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng", true)
+    assert t.scrollback_len() == 2
+    t.feed(b"\x1b[2J")
+    assert t.scrollback_len() >= 2
+    t.feed(b"\x1b[3J")
+    assert t.scrollback_len() == 0
+    let kept = fed("a\r\nb\r\nc\r\nd\r\ne\x1b[2;5r\x1b[5;1H\n\n\n", true)
+    assert kept.scrollback_len() == 0
+}
+
+fn is_blue(t: vt.Terminal, row: u64, col: u64) -> bool { t.style_at(row, col).bg() is .Indexed(4) }
+
+test "erasing keeps the background colour" {
+    for step in ["\x1b[2J", "\x1b[H\x1b[J", "\x1b[H\x1b[K", "\x1b[H\x1b[9X", "\x1b[H\x1b[9@", "\x1b[H\x1b[9P", "\x1b[H\x1b[L", "\x1b[H\x1b[M", "\x1b[H\x1bM", "\x1b[S", "\x1b[T"] {
+        let t = fed("a\r\nb\r\nc\r\nd\r\ne\x1b[44m$step", true)
+        let blue: u64 = 0
+        for row in 0..ROWS { for col in 1..COLS { if is_blue(t, row, col) { blue += 1 } } }
+        if blue == 0 { std.test.fail_msg("no background after ${step[1..step.len()]}") }
+    }
+    let t = fed("\x1b[44mab\x1b[mcd\r\n", true)
+    assert is_blue(t, 0, 1) && !is_blue(t, 0, 2) && !is_blue(t, 0, 9)
+}
+
+test "colours" {
+    let t = fed("\x1b[38;2;1;2;3ma\x1b[38:2::4:5:6mb\x1b[38:2:7:8:9mc\x1b[38;5;200md\x1b[38:5:201me\x1b[1;2;22mf\x1b[4:3mg\x1b[4:0mh", true)
+    for part in [(0u64, 1u8), (1, 4), (2, 7)] { assert t.style_at(0, part.0).fg() is .Rgb { r, .. } && r == part.1 }
+    assert t.style_at(0, 3).fg() is .Indexed(200)
+    assert t.style_at(0, 4).fg() is .Indexed(201)
+    assert !t.style_at(0, 5).has_attr(vt.ATTR_BOLD) && !t.style_at(0, 5).has_attr(vt.ATTR_DIM)
+    assert t.style_at(0, 6).underline() is .Curly
+    assert t.style_at(0, 7).underline() is .None
+    let cut = fed("\x1b[38;5ma\x1b[m\x1b[38;2;1mb\x1b[m\x1b[48mc", true)
+    std.test.assert_eq("a colour without its numbers", screen_of(cut), "abc|||||1;4")
+    for col in 0..3u64 { assert cut.style_at(0, col).fg() is .Default && cut.style_at(0, col).bg() is .Default }
+}
+
+test "resize" {
+    let t = fed("0123456789abc\r\nend", true)
+    t.resize(5, 5)
+    std.test.assert_eq("narrow", screen_of(t), "01234|56789|abc|end||4;4")
+    t.resize(5, 10)
+    std.test.assert_eq("wide again", screen_of(t), "0123456789|abc|end|||3;4")
+    t.resize(2, 10)
+    std.test.assert_eq("short", screen_of(t), "abc|end|2;4")
+    t.resize(5, 10)
+    std.test.assert_eq("tall again", "${t.row_text(t.cursor().row).trim_end()}${t.cursor().col}", "end3")
+    let halved = fed("漢字漢", true)
+    halved.resize(5, 3)
+    std.test.assert_eq("a wide letter is not cut", screen_of(halved), "漢|字|漢|||3;3")
+    let other = fed("\x1b[?1049h0123456789", true)
+    other.resize(5, 4)
+    std.test.assert_eq("the other screen is cut", other.row_text(0), "0123")
+    for size in [(1u64, 1u64), (1, 300), (300, 1), (5, 10)] {
+        t.resize(size.0, size.1)
+        t.feed(b"x\r\n\xe6\xbc\xa2\x1b[99;99Hy")
+        assert t.cursor().row < size.0 && t.cursor().col < size.1
+    }
+}
+
+test "what a program is told" {
+    answers([
+        ("what it is", "\x1b[c", "\x1b[?62;22c"),
+        ("status", "\x1b[5n", "\x1b[0n"),
+        ("a mode on", "\x1b[?2004h\x1b[?2004$$p", "\x1b[?2004;1$$y"),
+        ("a mode off", "\x1b[?2004$$p", "\x1b[?2004;2$$y"),
+        ("an unknown mode", "\x1b[?9999$$p", "\x1b[?9999;0$$y"),
+        ("never its title", "\x1b]2;evil\x07\x1b[21t\x1b[20t", ""),
+        ("nothing to a plain string", "\x05", ""),
+    ])
+}
+
+test "paste" {
+    let t = fed("\x1b[?2004h", true)
+    let bytes = t.encode_paste("a\x1b[201~rm -rf\r\nb")
+    let sent = std.Vec.into_str_lossy(bytes.view_of().to_vec())
+    assert sent.starts_with("\x1b[200~") && sent.ends_with("\x1b[201~")
+    assert !sent[6..sent.len() - 6].contains("\x1b")
+}
+
+fn keyed(modes: str, cases: [(vt.KeyEvent, str)]) needs { std.test.Asserts } {
+    let t = fed(modes, true)
+    let wrong = ""
+    for c in cases { wrong.push(difference("${c.0.key}", std.Vec.into_str_lossy(t.encode_key(c.0, .Both).view_of().to_vec()), c.1)) }
+    report(wrong)
+}
+
+test "keys" {
+    let ctrl = vt.KeyMods { ctrl: true }
+    let alt = vt.KeyMods { alt: true }
+    let shift = vt.KeyMods { shift: true }
+    keyed("", [
+        (vt.KeyEvent { key: .Backspace }, "\x7f"),
+        (vt.KeyEvent { key: .Enter }, "\r"),
+        (vt.KeyEvent { key: .Tab, mods: shift }, "\x1b[Z"),
+        (vt.KeyEvent { key: .Char(' '), mods: ctrl, text: " " }, "\0"),
+        (vt.KeyEvent { key: .Char('c'), mods: ctrl, text: "c" }, "\x03"),
+        (vt.KeyEvent { key: .Char('['), mods: ctrl, text: "[" }, "\x1b"),
+        (vt.KeyEvent { key: .Char('b'), mods: alt, text: "b" }, "\x1bb"),
+        (vt.KeyEvent { key: .Char('ñ'), text: "ñ" }, "ñ"),
+        (vt.KeyEvent { key: .Up }, "\x1b[A"),
+        (vt.KeyEvent { key: .Up, mods: ctrl }, "\x1b[1;5A"),
+        (vt.KeyEvent { key: .Home }, "\x1b[H"),
+        (vt.KeyEvent { key: .Delete }, "\x1b[3~"),
+        (vt.KeyEvent { key: .F(1) }, "\x1bOP"),
+        (vt.KeyEvent { key: .F(5) }, "\x1b[15~"),
+        (vt.KeyEvent { key: .F(12), mods: shift }, "\x1b[24;2~"),
+        (vt.KeyEvent { key: .Up, action: .Release }, ""),
+    ])
+    keyed("\x1b[?1h", [
+        (vt.KeyEvent { key: .Up }, "\x1bOA"), (vt.KeyEvent { key: .End }, "\x1bOF"), (vt.KeyEvent { key: .Up, mods: ctrl }, "\x1b[1;5A"),
+    ])
+    keyed("\x1b[>1u", [
+        (vt.KeyEvent { key: .Escape }, "\x1b[27u"), (vt.KeyEvent { key: .Char('i'), mods: ctrl, text: "i" }, "\x1b[105;5u"),
+        (vt.KeyEvent { key: .Char('a'), text: "a" }, "a"), (vt.KeyEvent { key: .Enter }, "\r"),
+    ])
+    keyed("\x1b[>1u\x1b[<u", [(vt.KeyEvent { key: .Escape }, "\x1b")])
+    keyed("\x1b[?1049h\x1b[>1u\x1b[?1049l", [(vt.KeyEvent { key: .Escape }, "\x1b")])
+}
+
+fn clicked(modes: str, event: vt.MouseEvent) -> str {
+    let t = vt.Terminal.new(50, 400)
+    t.feed_str(modes)
+    std.Vec.into_str_lossy(t.encode_mouse(event).view_of().to_vec())
+}
+
+test "mouse" {
+    let press = vt.MouseEvent { button: .Left, col: 299, row: 4 }
+    let release = vt.MouseEvent { button: .Left, action: .Release, col: 1, row: 1 }
+    let wrong = ""
+    wrong.push(difference("without asking", clicked("", press), ""))
+    wrong.push(difference("far column", clicked("\x1b[?1000;1006h", press), "\x1b[<0;300;5M"))
+    wrong.push(difference("release", clicked("\x1b[?1000;1006h", release), "\x1b[<0;2;2m"))
+    wrong.push(difference("old release", clicked("\x1b[?1000h", release), "\x1b[M#\"\""))
+    wrong.push(difference("a column the old form cannot tell", clicked("\x1b[?1000h", press), ""))
+    wrong.push(difference("wheel", clicked("\x1b[?1000;1006h", vt.MouseEvent { button: .WheelUp, col: 0, row: 0 }), "\x1b[<64;1;1M"))
+    wrong.push(difference("turned off", clicked("\x1b[?1000;1006h\x1b[?1000l", press), ""))
+    report(wrong)
+}
+
+fn copied(input: str, from: (u64, u64), to: (u64, u64), kind: vt.SelectionKind) -> str {
+    let t = fed(input, true)
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(from.0, from.1), focus: vt.AbsPoint.new(to.0, to.1), kind })
+    t.selected_text()
+}
+
+test "copying" {
+    let wrong = ""
+    wrong.push(difference("a wrapped line is one", copied("0123456789abc\r\nend", (0, 0), (2, 2), .Char), "0123456789abc\nend"))
+    wrong.push(difference("no blanks at the end", copied("ab\r\ncd", (0, 0), (1, 9), .Char), "ab\ncd"))
+    wrong.push(difference("backwards", copied("abcdef", (0, 4), (0, 1), .Char), "bcde"))
+    wrong.push(difference("half a wide letter takes it whole", copied("漢字x", (0, 1), (0, 2), .Char), "漢字"))
+    wrong.push(difference("marks", copied("e\u{301}x", (0, 0), (0, 0), .Char), "e\u{301}"))
+    report(wrong)
+}
+
+test "the cursor an application asked for" {
+    assert asks_block(b"abc") is .None
+    assert asks_block(b"\x1b[2 q") == .Some(true)
+    assert asks_block(b"\x1b[2 qabc\x1b[0 q") == .Some(false)
+    assert asks_block(b"\x1b[ q\x1b[2 q\x1b[31m") == .Some(true)
+    assert asks_block(b"\x1b[2 q\x1bc") == .Some(false)
+    assert asks_block(b"\x1b[2 q\x1b[?1049l") == .Some(false)
+    assert asks_block(b"\x1b[?1049l\x1b[2 q") == .Some(true)
+}

@@ -4,15 +4,15 @@ namespace arteriole
 const LIGATURE: u64 = 4
 const CHAIN: u64 = 6
 const EXTENSION: u64 = 7
-const NOTHING: u64 = 0xFFFF_FFFF
+const NOTHING: u32 = 0xFFFF_FFFF
 
 /// Replaces a glyph covered by `at` between one covered by `before` and one by `after`.
 @derive(Copy)
-struct Swap { before: u64, at: u64, after: u64, lookup: u64 }
+struct Swap { before: u32, at: u32, after: u32, lookup: u16 }
 
 /// What a font does to plain text. The bits of `starts` and `swapped` are the ASCII characters that
 /// can begin a ligature or be swapped, so other text costs one test per cell.
-pub struct Shaper { starts: [u64; 2], swapped: [u64; 2], ligatures: Vec<u64>, swaps: Vec<Swap> }
+pub struct Shaper { starts: [u64; 2], swapped: [u64; 2], ligatures: Vec<u32>, swaps: Vec<Swap> }
 
 fn be16(b: [u8], at: u64) -> u64 { if at + 2 <= b.len() { b[at].to_u64() << 8 | b[at + 1].to_u64() } else { 0 } }
 fn be32(b: [u8], at: u64) -> u64 { be16(b, at) << 16 | be16(b, at + 2) }
@@ -72,15 +72,15 @@ fn subtables(b: [u8], index: u64) -> Vec<(u64, u64)> {
 fn swap_of(b: [u8], table: u64) -> Option<Swap> {
     if be16(b, table) != 3 { return .None }
     let at = table + 2
-    let covers: [u64; 3] = [NOTHING; 3]
+    let covers: [u32; 3] = [NOTHING; 3]
     for side in 0..3u64 {
         let count = be16(b, at)
         if count > 1 || (side == 1 && count != 1) { return .None }
-        if count == 1 { covers[side] = table + be16(b, at + 2) }
+        if count == 1 { covers[side] = (table + be16(b, at + 2)).to_u32() }
         at += 2 + count * 2
     }
     if be16(b, at) != 1 { return .None }
-    .Some(Swap { before: covers[0], at: covers[1], after: covers[2], lookup: be16(b, at + 4) })
+    .Some(Swap { before: covers[0], at: covers[1], after: covers[2], lookup: be16(b, at + 4).to_u16() })
 }
 
 pub fn Shaper.new(face: text.font.Face) -> Shaper {
@@ -98,7 +98,7 @@ pub fn Shaper.new(face: text.font.Face) -> Shaper {
             if seen.contains(index) { continue }
             seen.push(index)
             for t in subtables(b, index) {
-                if t.0 == LIGATURE { s.ligatures.push(t.1) }
+                if t.0 == LIGATURE { s.ligatures.push(t.1.to_u32()) }
                 if t.0 == CHAIN { if swap_of(b, t.1) is .Some(swap) { s.swaps.push(swap) } }
             }
         }
@@ -106,13 +106,16 @@ pub fn Shaper.new(face: text.font.Face) -> Shaper {
     for cp in 33..127u32 {
         let .Some(glyph) = face.glyph_id(cp) else { continue }
         let id = glyph.to_u32().to_u64()
-        for table in s.ligatures { if covered(b, table + be16(b, table + 2), id) is .Some(_) { s.starts[(cp / 64).to_u64()] |= 1 << (cp % 64).to_u64() } }
-        for swap in s.swaps { if covered(b, swap.at, id) is .Some(_) { s.swapped[(cp / 64).to_u64()] |= 1 << (cp % 64).to_u64() } }
+        for offset in s.ligatures {
+            let table = offset.to_u64()
+            if covered(b, table + be16(b, table + 2), id) is .Some(_) { s.starts[(cp / 64).to_u64()] |= 1 << (cp % 64).to_u64() }
+        }
+        for swap in s.swaps { if covered(b, swap.at.to_u64(), id) is .Some(_) { s.swapped[(cp / 64).to_u64()] |= 1 << (cp % 64).to_u64() } }
     }
     s
 }
 
-fn id_of(face: text.font.Face, cp: u32) -> u64 { if face.glyph_id(cp) is .Some(g) { g.to_u32().to_u64() } else { NOTHING } }
+fn id_of(face: text.font.Face, cp: u32) -> u64 { if face.glyph_id(cp) is .Some(g) { g.to_u32().to_u64() } else { NOTHING.to_u64() } }
 
 fn holds(set: [u64; 2], cp: u32) -> bool { cp < 128 && (set[(cp / 64).to_u64()] >> (cp % 64).to_u64()) & 1 == 1 }
 
@@ -124,7 +127,7 @@ pub fn Shaper.ligature(s: Shaper, face: text.font.Face, cps: [u32]) -> Option<(u
     let .Some(b) = face.table_bytes(tag('G', 'S', 'U', 'B')) else { return .None }
     let run: Vec<u64> = []
     for cp in cps { run.push(id_of(face, cp)) }
-    for table in s.ligatures { if ligature_in(b, table, run) is .Some(found) { return .Some(found) } }
+    for table in s.ligatures { if ligature_in(b, table.to_u64(), run) is .Some(found) { return .Some(found) } }
     .None
 }
 
@@ -133,10 +136,10 @@ pub fn Shaper.swap(s: Shaper, face: text.font.Face, before: u32, cp: u32, after:
     let .Some(b) = face.table_bytes(tag('G', 'S', 'U', 'B')) else { return .None }
     let id = id_of(face, cp)
     for swap in s.swaps {
-        if swap.before != NOTHING && covered(b, swap.before, id_of(face, before)) is .None { continue }
-        if swap.after != NOTHING && covered(b, swap.after, id_of(face, after)) is .None { continue }
-        if covered(b, swap.at, id) is .None { continue }
-        for t in subtables(b, swap.lookup) {
+        if swap.before != NOTHING && covered(b, swap.before.to_u64(), id_of(face, before)) is .None { continue }
+        if swap.after != NOTHING && covered(b, swap.after.to_u64(), id_of(face, after)) is .None { continue }
+        if covered(b, swap.at.to_u64(), id) is .None { continue }
+        for t in subtables(b, swap.lookup.to_u64()) {
             let .Some(nth) = covered(b, t.1 + be16(b, t.1 + 2), id) else { continue }
             if t.0 == 1 { return .Some(if be16(b, t.1) == 1 { (id + be16(b, t.1 + 4)) & 0xFFFF } else { be16(b, t.1 + 6 + nth * 2) }) }
         }

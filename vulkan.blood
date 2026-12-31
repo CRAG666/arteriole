@@ -160,7 +160,7 @@ pub struct Gpu {
     cells: Block
     atlas: Block
     pictures: Block
-    bases: Vec<u64>
+    bases: Vec<u32>
     targets: Vec<Target>
     stale: Vec<Vec<bool>>
     bg: u32
@@ -423,31 +423,32 @@ fn Gpu.upload_pictures(mut g: Gpu, mut images: Images, term: vt.Terminal) needs 
     g.bases = []
     for i in 0..images.pictures.len() {
         images.fetch(term, i)
-        g.bases.push(words)
+        g.bases.push(words.to_u32())
         words += images.pictures[i].pixels.len()
     }
     g.drop_block(g.pictures)
     g.pictures = g.block(std.num.max(words, 4) * 4, false)?
     for i in 0..images.pictures.len() {
         let pixels = images.pictures[i].pixels.len()
-        if pixels > 0 { let _ = Sys.copy_words(g.pictures.at + g.bases[i] * 4, images.pictures[i].pixels, pixels * 4) }
+        if pixels > 0 { let _ = Sys.copy_words(g.pictures.at + g.bases[i].to_u64() * 4, images.pictures[i].pixels, pixels * 4) }
     }
     images.rest()
     g.connect()?
 }
 
-fn Gpu.dispatch_sprites(g: Gpu, mut s: Stage, images: Images, grid: Grid, under: bool, size: CellSize, first: u64, last: u64, between: Barrier) needs { Vk, std.Unsafe } {
+fn Gpu.dispatch_sprites(g: Gpu, mut s: Stage, images: Images, grid: Grid, under: bool, size: CellSize, first: u64, last: u64, painted: u64) needs { Vk, std.Unsafe } {
     for sprite in images.sprites {
-        let top = std.num.max(sprite.top, first * size.h)
-        let bottom = std.num.min(sprite.bottom, last * size.h)
-        if (sprite.z < 0) != under || top >= bottom || images.pictures[sprite.picture].broken { continue }
-        let wide = sprite.right - sprite.left
+        let top = std.num.max(sprite.top.to_u64(), first * size.h)
+        let bottom = std.num.min(sprite.bottom.to_u64(), last * size.h)
+        if (sprite.z < 0) != under || top >= bottom || images.pictures[sprite.picture.to_u64()].hidden() { continue }
+        let left = sprite.left.to_u64()
+        let wide = sprite.right.to_u64() - left
         let push: Vec<u32> = [
-            (grid.left + sprite.left).to_u32(), (grid.top + top).to_u32(), wide.to_u32(), (bottom - top).to_u32(),
-            (sprite.left.to_i64() - sprite.x).to_u32(), (top.to_i64() - sprite.y).to_u32(), sprite.look.wide.to_u32(),
-            g.bases[sprite.picture].to_u32(), (g.stride / 4).to_u32(),
+            (grid.left + left).to_u32(), (grid.top + top).to_u32(), wide.to_u32(), (bottom - top).to_u32(),
+            (left.to_i64() - sprite.x.to_i64()).to_u32(), (top.to_i64() - sprite.y.to_i64()).to_u32(), sprite.look.wide,
+            g.bases[sprite.picture.to_u64()], (g.stride / 4).to_u32(),
         ]
-        g.barrier(mut s, 0x800, 0x800, between)
+        Vk.cmd_barrier(g.procs.barrier, g.commands, 0x800, 0x800, 0, 0, 0, 1, painted, 0, 0)
         Vk.cmd_pipeline(g.procs.pipeline, g.commands, COMPUTE, g.image_pipeline)
         Vk.cmd_push(g.procs.push, g.commands, g.layout, COMPUTE_STAGE, 0, push.len().to_u32() * 4, push)
         Vk.cmd_dispatch(g.procs.dispatch, g.commands, ((wide + GROUP_W - 1) / GROUP_W).to_u32(), ((bottom - top + GROUP_H - 1) / GROUP_H).to_u32(), 1)
@@ -477,7 +478,7 @@ fn Gpu.upload(mut g: Gpu, grid: Grid, mut glyphs: Glyphs) needs { Vk, Sys, std.U
         let _ = Sys.copy_words(g.atlas.at + first * 4, glyphs.atlas.view_of()[first..first + words], words * 4)
     }
     for row in 0..grid.rows {
-        if !grid.dirty[grid.slot(row)] { continue }
+        if grid.dirty[grid.slot(row)].to == 0 { continue }
         let first = grid.slot(row) * grid.cols
         let _ = Sys.copy_cells(g.cells.at + first * 16, grid.cells.view_of()[first..first + grid.cols], grid.cols * 16)
     }
@@ -516,20 +517,21 @@ pub fn Gpu.draw(mut g: Gpu, mut w: Window, grid: Grid, mut glyphs: Glyphs, mut i
         g.barrier(mut s, 1, 0x800, Barrier { to: 0x60, ..shared })
     }
     let between = Barrier { from: 0x40, to: 0x60, from_family: g.family, ..shared }
+    let painted = s.put(between)
     let set = s.put(t.set)
     Vk.cmd_sets(p.sets, g.commands, COMPUTE, g.layout, 0, 1, set, 0, 0)
     let push: Vec<u32> = [
         size.w.to_u32(), size.h.to_u32(), grid.cols.to_u32(), grid.rows.to_u32(), grid.left.to_u32(), grid.top.to_u32(),
         (g.stride / 4).to_u32(), grid.base.to_u32(), 0, 0, 0, grid.bg,
-        o.cursor_col.to_u32(), o.cursor_row.to_u32(), o.cursor_shape, grid.cursor,
-        if o.selected { o.sel_first.to_u32() } else { 1 }, if o.selected { o.sel_last.to_u32() } else { 0 },
+        o.cursor_col.to_u32(), o.cursor_row.to_u32(), o.cursor_shape.to_u32(), grid.cursor,
+        if o.selected { o.sel_first } else { 1 }, if o.selected { o.sel_last } else { 0 },
         grid.selection, grid.selected_text, size.underline_y.to_u32(), size.strike_y.to_u32(), size.thick.to_u32(),
     ]
     let across = ((grid.cols * size.w + GROUP_W - 1) / GROUP_W).to_u32()
     let row: u64 = 0
     while row < grid.rows {
         let end = row
-        while end < grid.rows && (grid.dirty[grid.slot(end)] || g.stale[pick][end]) { end += 1 }
+        while end < grid.rows && (grid.dirty[grid.slot(end)].to > 0 || g.stale[pick][end]) { end += 1 }
         if end > row {
             push[8] = row.to_u32()
             push[9] = end.to_u32()
@@ -537,7 +539,7 @@ pub fn Gpu.draw(mut g: Gpu, mut w: Window, grid: Grid, mut glyphs: Glyphs, mut i
             let under = false
             for sprite in images.sprites { under = under || sprite.z < 0 }
             for mode in if under { [1u32, 2] } else { [0u32, 0] } {
-                if mode == 2 { g.dispatch_sprites(mut s, images, grid, true, size, row, end, between) }
+                if mode == 2 { g.dispatch_sprites(mut s, images, grid, true, size, row, end, painted) }
                 if mode == 2 { g.barrier(mut s, 0x800, 0x800, between) }
                 push[10] = mode
                 Vk.cmd_pipeline(p.pipeline, g.commands, COMPUTE, g.cells_pipeline)
@@ -545,7 +547,7 @@ pub fn Gpu.draw(mut g: Gpu, mut w: Window, grid: Grid, mut glyphs: Glyphs, mut i
                 Vk.cmd_dispatch(p.dispatch, g.commands, across, down, 1)
                 if !under { break }
             }
-            g.dispatch_sprites(mut s, images, grid, false, size, row, end, between)
+            g.dispatch_sprites(mut s, images, grid, false, size, row, end, painted)
         }
         row = end + 1
     }
@@ -557,11 +559,11 @@ pub fn Gpu.draw(mut g: Gpu, mut w: Window, grid: Grid, mut glyphs: Glyphs, mut i
     let fence = s.put(g.fence)
     ok(Vk.wait(p.wait, g.device, 1, fence, 1, FENCE_LIMIT_NS), "vkWaitForFences")?
     ok(Vk.reset(p.reset, g.device, 1, fence), "vkResetFences")?
-    let bands: Vec<(u32, u32, u32)> = if t.fresh { Vec.filled(1, (0, g.height.to_u32(), g.width.to_u32())) } else { grid.damage(size.h, g.width.to_u32()) }
-    w.present(t.id, bands)
+    let areas: Vec<Area> = if t.fresh { [Area { x: 0, y: 0, w: g.width.to_u32(), h: g.height.to_u32() }] } else { grid.damage(size) }
+    w.present(t.id, areas)
     g.targets[pick] = Target { busy: true, fresh: false, ..t }
     g.stale[pick] = Vec.filled(grid.rows, false)
     let other = 1 - pick
-    if !g.targets[other].fresh { for r in 0..grid.rows { if grid.dirty[grid.slot(r)] { g.stale[other][r] = true } } }
+    if !g.targets[other].fresh { for r in 0..grid.rows { if grid.dirty[grid.slot(r)].to > 0 { g.stale[other][r] = true } } }
     true
 }
