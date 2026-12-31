@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 namespace arteriole
 
-const READ_SIZE: u64 = 4096
+const READ_SIZE: u64 = 16384
 /// Less than this in one read means the terminal was drained.
 const FULL_READ: u64 = 4000
 /// Waiting this long after a short read lets the kernel gather the output: a flood takes 30 times
@@ -13,8 +13,8 @@ const FLOOD_GAP_NS: u64 = 200_000
 const FLOOD_BYTES: u64 = 1_048_576
 const FLOOD_FRAME_NS: u64 = 33_000_000
 const PR_SET_TIMERSLACK: i32 = 29
-/// `vt` keeps 256 answers per feed and the shortest question has 2 bytes.
-const FEED_SIZE: u64 = 512
+/// `vt` keeps every answer to this much output.
+const FEED_SIZE: u64 = 4096
 const READ_BUDGET: u64 = 1_048_576
 const STYLES: [(str, str); 4] = [
     (config.FONT, "monospace"), (config.FONT_BOLD, "monospace:bold"), (config.FONT_ITALIC, "monospace:italic"),

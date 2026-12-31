@@ -1,0 +1,186 @@
+/// Whole lines that scroll the screen, many at a time: the state of the screen changes once per batch.
+namespace vt
+
+/// What a batch of lines did: the next byte, the rows added, the characters printed and the last one.
+@derive(Copy)
+priv struct Lines { next: u64, rows: u64, printed: u64, last: u32 }
+
+/// Printable ASCII bytes from `at` on, or more than `most` if there are more.
+@inline(always)
+@overflow(wrap)
+priv fn print_run(data: [u8], at: u64, n: u64, most: u64) -> u64 {
+    let run: u64 = 0
+    while run <= most && at + run + 32 <= n {
+        let stop: u32 = non_print_mask32(std.simd.u8x32.load(data, at + run))
+        if stop != 0 { return run + stop.trailing_zeros().to_u64() }
+        run += 32
+    }
+    most + 1
+}
+
+/// Eight cells with the first `count` bytes from `at` on, and empty ones after them.
+@inline(always)
+@overflow(wrap)
+priv fn put_eight(mut cells: [u64], to: u64, data: [u8], at: u64, count: u64, look: simd<u64, 4>) {
+    let b: [u8] = data[at..at + 8]
+    let low = std.simd.u64x4.from_array([b[0].to_u64(), b[1].to_u64(), b[2].to_u64(), b[3].to_u64()])
+    let high = std.simd.u64x4.from_array([b[4].to_u64(), b[5].to_u64(), b[6].to_u64(), b[7].to_u64()])
+    let end = std.simd.u64x4.splat(count)
+    let none = std.simd.u64x4.splat(0)
+    std.simd.u64x4.store_slice(std.simd.u64x4.select(std.simd.u64x4.from_array([0, 1, 2, 3]) < end, low | look, none), mut cells, to)
+    std.simd.u64x4.store_slice(std.simd.u64x4.select(std.simd.u64x4.from_array([4, 5, 6, 7]) < end, high | look, none), mut cells, to + 4)
+}
+
+/// Prints lines of up to 8 bytes on rows that are in use and held up to 8 cells, as `append_lines` does.
+/// `row` is empty and has a `gen` of 1. Returns the next byte and the rows added.
+@inline(always)
+@overflow(wrap)
+priv fn append_short(mut cells: [u64], mut metas: [RowMeta], data: [u8], start: u64, n: u64, row0: u64, limit: u64, cols: u64, tint: simd<u64, 4>, look: u16, first_id: u64, stride: u64) -> (u64, u64) {
+    let at: u64 = start
+    let row: u64 = row0
+    let from: u64 = row0 * cols
+    let id: u64 = first_id - stride
+    let last: u64 = std.num.min(limit, (PAGE_CELLS - 8) / cols)
+    while at + 40 <= n {
+        let block = std.simd.u8x32.load(data, at)
+        let returns: u32 = (block == std.simd.u8x32.splat(13)).bitmask()
+        let feeds: u32 = (block == std.simd.u8x32.splat(10)).bitmask()
+        let odd: u32 = (non_print_mask32(block) ^ (returns | feeds)) | ((returns << 1) ^ feeds)
+        let ends: u64 = (feeds & (odd - 1) & ~odd).to_u64()
+        let here: u64 = 0
+        while ends != 0 && row < last {
+            let end: u64 = ends.trailing_zeros()
+            let run: u64 = end - 1 - here
+            let old: RowMeta = metas[row + 1]
+            if run > 8 || old.used_cols > 8 || (old.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0 { return (at + here, row - row0) }
+            put_eight(mut cells, from, data, at + here, run, tint)
+            metas[row] = RowMeta { id, gen: 1 + run.to_u32(), flags: if run == 0 { 0 } else { look }, used_cols: run.to_u16() }
+            here = end + 1
+            ends = ends & (ends - 1)
+            row += 1
+            from += cols
+            id += stride
+        }
+        if here == 0 { break }
+        at += here
+    }
+    (at, row - row0)
+}
+
+/// Prints the ASCII lines that start at `start` and end in CR LF, each one on the last row of the page, and
+/// adds a row after each. The last row has to be empty. Cells of rows not in use yet may hold old text up to
+/// their `used_cols`, so a line and what it has to erase are written together.
+@overflow(wrap)
+priv fn Page.append_lines(mut p: Page, data: [u8], start: u64, n: u64, cols: u64, room: u64, base: u64, look: u16, first_id: u64, stride: u64) -> Lines {
+    let done = Lines { next: start, rows: 0, printed: 0, last: 0 }
+    let tint = std.simd.u64x4.splat(base)
+    let row: u64 = p.row_count - 1
+    let fresh: u64 = p.high_water
+    let cells: [u64] = std.buf.slice_mut<u64>(mut p.cells, 0, PAGE_CELLS)
+    let metas: [RowMeta] = std.buf.slice_mut<RowMeta>(mut p.meta, 0, std.buf.len<RowMeta>(p.meta))
+    let meta: RowMeta = metas[row]
+    let stale: u64 = 0
+    let at: u64 = start
+    let id: u64 = first_id
+    while done.rows < room {
+        if meta.gen == 1 && stale <= 8 && row + 1 < fresh && done.rows > 0 {
+            let limit: u64 = std.num.min(row + room - done.rows, fresh - 1)
+            let (next, rows): (u64, u64) = append_short(mut cells, mut metas, data, at, n, row, limit, cols, tint, look, id, stride)
+            if rows > 0 {
+                let run: u64 = next - at - 2 * rows
+                done.printed += run
+                done.rows += rows
+                at = next
+                row += rows
+                meta = RowMeta.empty(id + (rows - 1) * stride)
+                id += rows * stride
+                stale = metas[row].used_cols.to_u64()
+                if done.rows >= room { break }
+            }
+        }
+        let run: u64 = print_run(data, at, n, cols)
+        if run > cols || at + run + 16 > n || data[at + run] != 13 || data[at + run + 1] != 10 { break }
+        let from: u64 = row * cols
+        let reach: u64 = if run > stale { run } else { stale }
+        if from + reach + 8 > PAGE_CELLS { break }
+        let col: u64 = 0
+        while col < reach {
+            let left: u64 = if run > col { run - col } else { 0 }
+            put_eight(mut cells, from + col, data, if left > 0 { at + col } else { at }, left, tint)
+            col += 8
+        }
+        if run > 0 {
+            metas[row] = RowMeta { id: meta.id, gen: meta.gen + run.to_u32(), flags: meta.flags | look, used_cols: run.to_u16() }
+        } else {
+            metas[row] = meta
+        }
+        done.printed += run
+        done.rows += 1
+        at += run + 2
+        row += 1
+        stale = 0
+        if row < fresh {
+            let old: RowMeta = metas[row]
+            stale = if (old.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0 || old.used_cols.to_u64() > cols { cols } else { old.used_cols.to_u64() }
+        }
+        meta = RowMeta.empty(id)
+        id += stride
+    }
+    if done.rows > 0 {
+        let from: u64 = row * cols
+        for i in from..from + stale { cells[i] = 0 }
+        metas[row] = meta
+        p.row_count = row + 1
+        if row + 1 > fresh { p.high_water = row + 1 }
+        done.next = at
+        while done.printed > 0 && done.last < 32 {
+            at -= 1
+            done.last = data[at].to_u32()
+        }
+    }
+    done
+}
+
+/// Takes ASCII lines while each one scrolls the whole primary screen, from the start of an empty last row.
+/// Returns where it stopped: at `start` when the screen is in any other state.
+@overflow(wrap)
+priv fn feed_lines(mut s: Screen, data: [u8], start: u64, n: u64) -> u64 {
+    if s.cursor.row + 1 != s.rows || s.cursor.col != 0 || s.cursor.pending_wrap || s.scroll_top != 0 || s.scroll_bottom + 1 != s.rows
+        || !s.has_scrollback || s.scroll_offset != 0 || s.marks.len() > 0 || s.selection is .Some(_) || s.cached_erase_raw != 0
+        || s.pages.has_permuted || s.pages.ring_count == 0 {
+        return start
+    }
+    let tail: u64 = s.pages.ring[(s.pages.ring_head + s.pages.ring_count - 1) & s.pages.ring_mask].to_u64()
+    let head: u64 = s.pages.ring[s.pages.ring_head & s.pages.ring_mask].to_u64()
+    let count: u64 = s.pages.pages[tail].row_count
+    if count == 0 || count >= s.pages.rows_cap || !s.pages.pages[tail].meta_matches_cells || s.pages.pages[head].links.has_bindings { return start }
+    let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[tail].meta, count - 1)
+    if meta.used_cols != 0 || meta.flags != 0 { return start }
+    let room: u64 = s.pages.rows_cap - count
+    let spare: u64 = room
+    if s.pages.max_total_rows != 0 {
+        spare = if s.pages.max_total_rows > s.pages.total_rows { s.pages.max_total_rows - s.pages.total_rows } else { 0 }
+        let drops: u64 = if s.pages.ring_count > 1 { s.pages.rows_cap - 1 - s.pages.head_skip } else { 0 }
+        if s.pages.total_rows > s.pages.max_total_rows { return start }
+        room = std.num.min(room, spare + drops)
+    }
+    let sid: u16 = s.resolve_style_for_page(tail.to_u32())
+    let look: u16 = if sid != 0 { ROW_STYLED } else { 0 }
+    let base: u64 = s.cached_ascii_base
+    let done = s.pages.pages[tail].append_lines(data, start, n, s.cols, room, base, look, s.pages.next_row_id, s.pages.row_id_stride)
+    if done.rows == 0 { return start }
+    s.pages.next_row_id += done.rows * s.pages.row_id_stride
+    let dropped: u64 = if done.rows > spare { done.rows - spare } else { 0 }
+    s.pages.total_rows += done.rows - dropped
+    if dropped > 0 {
+        s.pages.head_skip += dropped
+        s.pages.pages[head].start_row = s.pages.head_skip
+        s.evicted_rows += dropped
+    }
+    if done.printed > 0 { s.last_cp = done.last }
+    s.mark_all_dirty()
+    s.generation += done.printed + done.rows - 1
+    let row: u64 = count + done.rows - 1
+    s.cached_row = .Some(RowLoc { page_id: tail.to_u32(), row_in_page: row.to_u32(), cell_off: row * s.cols })
+    done.next
+}

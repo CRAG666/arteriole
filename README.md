@@ -159,4 +159,4 @@ Report bugs in [the issues](https://github.com/CRAG666/arteriole/issues), with y
 
 ## License
 
-[AGPL-3.0-only](LICENSE). The letters in the images come from [Anton](https://fonts.google.com/specimen/Anton) and OpenMono, both under the SIL Open Font License.
+[AGPL-3.0-only](LICENSE). `vt/` is the terminal emulator of Blood with faster paths for output, under its own [MIT license](vt/LICENSE). The letters in the images come from [Anton](https://fonts.google.com/specimen/Anton) and OpenMono, both under the SIL Open Font License.

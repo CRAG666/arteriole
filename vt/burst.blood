@@ -1,0 +1,300 @@
+/// Short words among colours and cursor jumps: the state of the screen stays in registers while they last.
+namespace vt
+
+/// The longest word a burst takes.
+priv const WORD_CELLS: u64 = 16
+
+/// The bytes a step of a burst may read.
+priv const BURST_BYTES: u64 = 64
+
+/// The decimal number at `at` and its digits, from 1 to 3. Any other count means there is none that short.
+@inline(always)
+@overflow(wrap)
+priv fn short_number(data: [u8], at: u64) -> (u32, u64) {
+    let word: u32 = std.simd.u32x4.load(data, at).lane(0) ^ 0x3030_3030
+    let digits: u64 = ((((word + 0x0606_0606) | word) & 0xF0F0_F0F0).trailing_zeros() >> 3).to_u64()
+    let high: u32 = word << (32 - digits * 8).to_u32()
+    ((high >> 24) + ((high >> 16) & 0xFF) * 10 + ((high >> 8) & 0xFF) * 100, digits)
+}
+
+/// Writes four letters of a word whose first cell is `to`, from the letter `lane` on. Those from `count` on are
+/// not letters and leave their cells as they are.
+@inline(always)
+@overflow(wrap)
+priv fn put_four(mut cells: [u64], to: u64, lane: u64, text: [u8], count: u64, look: simd<u64, 4>) {
+    let fresh = std.simd.u64x4.from_array([text[lane].to_u64(), text[lane + 1].to_u64(), text[lane + 2].to_u64(), text[lane + 3].to_u64()]) | look
+    let taken = std.simd.u64x4.from_array([lane, lane + 1, lane + 2, lane + 3]) < std.simd.u64x4.splat(count)
+    std.simd.u64x4.store_slice(std.simd.u64x4.select(taken, fresh, std.simd.u64x4.load_slice(cells, to + lane)), mut cells, to + lane)
+}
+
+/// Reports whether a word from the cell `first` to the cell `last` covers one half of a wide character.
+@inline(always)
+priv fn splits_wide(first: u64, last: u64) -> bool {
+    (first >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK == WIDE_TAIL || (last >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK == WIDE_PRIMARY
+}
+
+/// Where a burst is: the cursor and its row, the pen, what it printed and the next byte.
+/// `style_id` belongs to `style` only when `known`.
+@derive(Copy)
+priv struct Burst {
+    at: u64,
+    row: u64,
+    col: u64,
+    wrap: bool,
+    rip: u64,
+    from: u64,
+    style: Style,
+    known: bool,
+    style_id: u16,
+    printed: u64,
+    last: u64,
+    ring: Ring,
+}
+
+/// The deferred scroll of a region, as `PageList` keeps it. `turns` is 0 when there is none to go on with.
+@derive(Copy)
+priv struct Ring { top: u64, len: u64, head: u64, turns: u64, writes: u32 }
+
+/// `ESC [ 38;2;` with a zero after it, and `ESC [ 0 m`, as they are in memory.
+priv const TRUE_COLOR: u64 = 0x003B_323B_3833_5B1B
+priv const RESET: u32 = 0x6D30_5B1B
+
+/// Prints words that each come after their `ESC [ 38;2;r;g;b m`, with the `ESC [ 0 m` and the space that follow
+/// them if there are any. The row stays the same, so its state is read and written once.
+@overflow(wrap)
+priv fn Page.print_colored(mut p: Page, data: [u8], n: u64, cols: u64, pen: u64, start: Burst) -> Burst {
+    let now: Burst = start
+    let row: [u64] = std.buf.slice_mut<u64>(mut p.cells, now.from, now.from + cols)
+    let plain: u64 = ascii_cell_base_pen(0, false, pen)
+    let at: u64 = now.at
+    let col: u64 = now.col
+    while at + BURST_BYTES <= n && col + WORD_CELLS < cols {
+        let ahead: [u8] = data[at..at + BURST_BYTES]
+        if std.simd.u64x2.load(ahead, 0).lane(0) << 8 != TRUE_COLOR << 8 { break }
+        let (red, reds): (u32, u64) = short_number(ahead, 7)
+        let (green, greens): (u32, u64) = short_number(ahead, 8 + reds)
+        let (blue, blues): (u32, u64) = short_number(ahead, 9 + reds + greens)
+        let text: u64 = 10 + reds + greens + blues
+        let marks: u8 = (ahead[7 + reds] ^ ';') | (ahead[8 + reds + greens] ^ ';') | (ahead[text - 1] ^ 'm')
+        let stops: u32 = ((std.simd.u8x16.load(ahead, text) - std.simd.u8x16.splat(0x20)) >= std.simd.u8x16.splat(0x5F)).bitmask()
+        let run: u64 = stops.trailing_zeros().to_u64()
+        if marks != 0 || std.num.max(std.num.max(reds - 1, greens - 1), blues - 1) > 2 || run - 1 >= WORD_CELLS - 1 { break }
+        let style = Style { fg: ui.tokens.PackedColor.rgb(std.num.min(red, 255).to_u8(), std.num.min(green, 255).to_u8(), std.num.min(blue, 255).to_u8()) }
+        let .Some(id) = p.styles.quick_intern(style) else { break }
+        let letters: [u8] = ahead[text..text + WORD_CELLS]
+        let base = std.simd.u64x4.splat(ascii_cell_base_pen(id, false, pen))
+        put_four(mut row, col, 0, letters, run, base)
+        put_four(mut row, col, 4, letters, run, base)
+        if run > 8 {
+            put_four(mut row, col, 8, letters, run, base)
+            put_four(mut row, col, 12, letters, run, base)
+        }
+        now.style = style
+        now.style_id = id
+        col += run
+        at += text + run
+        now.last = at - 1
+        if std.simd.u32x4.load(ahead, text + run).lane(0) == RESET {
+            now.style = Style.default()
+            now.style_id = 0
+            at += 4
+            if ahead[text + run + 4] == ' ' {
+                row[col] = plain | 0x20
+                now.last = at
+                col += 1
+                at += 1
+            }
+        }
+    }
+    if at == start.at { return start }
+    let printed: u64 = col - start.col
+    let meta: RowMeta = std.buf.get<RowMeta>(p.meta, now.rip)
+    std.buf.set<RowMeta>(mut p.meta, now.rip, RowMeta { id: meta.id, gen: meta.gen + printed.to_u32(), flags: meta.flags | ROW_STYLED, used_cols: std.num.max(meta.used_cols, col.to_u16()) })
+    now.at = at
+    now.col = col
+    now.known = true
+    now.printed += printed
+    now
+}
+
+/// Takes `ESC [ row;col H`, `ESC [ 38;2;r;g;b m`, `ESC [ 48;2;r;g;b m`, `ESC [ code m`, `ESC [ code;code m` and
+/// words of up to `WORD_CELLS` ASCII characters that fit on their row, until there is anything else, or the
+/// cursor would leave its row while a scroll is `held`. `top_rip` is the row in the page of the first row of the
+/// screen. When the cursor leaves the page it stops with a `rip` from `rows_cap` on.
+@overflow(wrap)
+priv fn Page.take_burst(mut p: Page, mut dirty: [u64], data: [u8], n: u64, rows: u64, cols: u64, rows_cap: u64, top_rip: u64, held: bool, pen: u64, start: Burst) -> Burst {
+    let now: Burst = start
+    let base = std.simd.u64x4.splat(ascii_cell_base_pen(now.style_id, false, pen))
+    let look: u16 = if now.style_id != 0 { ROW_STYLED } else { 0 }
+    let slots: [u16] = std.buf.slice<u16>(p.row_slots, 0, std.buf.len<u16>(p.row_slots))
+    while now.at + BURST_BYTES <= n {
+        let ahead: [u8] = data[now.at..now.at + BURST_BYTES]
+        if ahead[0] == 10 {
+            if now.ring.turns == 0 || now.row != now.ring.top + now.ring.len - 1 || !now.style.bg.is_default() { break }
+            let done: RowMeta = std.buf.get<RowMeta>(p.meta, now.rip)
+            let next: u64 = now.ring.top + now.ring.head
+            let old: RowMeta = std.buf.get<RowMeta>(p.meta, next)
+            if (done.flags & (ROW_HAS_WIDE | ROW_WRAP)) != 0 || (old.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0 { break }
+            now.rip = next
+            now.from = (if slots.len() > 0 { slots[next].to_u64() } else { next }) * cols
+            fill_u64_range(mut p.cells, now.from, std.num.min(old.used_cols.to_u64(), cols), 0)
+            std.buf.set<RowMeta>(mut p.meta, next, RowMeta { id: 0, gen: 1, flags: 0, used_cols: 0 })
+            now.ring.writes += done.gen - 1
+            now.ring.head = if now.ring.head + 1 == now.ring.len { 0 } else { now.ring.head + 1 }
+            now.ring.turns += 1
+            now.wrap = false
+            now.at += 1
+            continue
+        }
+        if ahead[0] == 13 {
+            now.col = 0
+            now.wrap = false
+            now.at += 1
+            continue
+        }
+        if ahead[0] != 0x1B {
+            let stops: u32 = ((std.simd.u8x16.load(ahead, 0) - std.simd.u8x16.splat(0x20)) >= std.simd.u8x16.splat(0x5F)).bitmask()
+            let run: u64 = (stops | 0x1_0000).trailing_zeros().to_u64()
+            let to: u64 = now.from + now.col
+            if run - 1 >= WORD_CELLS - 1 || now.wrap || run > cols - now.col || to > PAGE_CELLS - WORD_CELLS { break }
+            let meta: RowMeta = std.buf.get<RowMeta>(p.meta, now.rip)
+            if (meta.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0 && now.col < meta.used_cols.to_u64() {
+                if (meta.flags & ROW_HAS_HYPERLINK) != 0 || now.col < 2 || splits_wide(std.buf.get<u64>(p.cells, to), std.buf.get<u64>(p.cells, to + run - 1)) { break }
+            }
+            if !now.known {
+                if p.styles.quick_intern(now.style) is .Some(id) { now.style_id = id } else { break }
+                look = if now.style_id != 0 { ROW_STYLED } else { 0 }
+                base = std.simd.u64x4.splat(ascii_cell_base_pen(now.style_id, false, pen))
+                now.known = true
+            }
+            let word: [u64] = std.buf.slice_mut<u64>(mut p.cells, to, to + WORD_CELLS)
+            put_four(mut word, 0, 0, ahead, run, base)
+            put_four(mut word, 0, 4, ahead, run, base)
+            if run > 8 {
+                put_four(mut word, 0, 8, ahead, run, base)
+                put_four(mut word, 0, 12, ahead, run, base)
+            }
+            if dirty.len() > 0 { dirty[now.row >> 6] = dirty[now.row >> 6] | (1 << (now.row & 63)) }
+            now.col += run
+            std.buf.set<RowMeta>(mut p.meta, now.rip, RowMeta { id: meta.id, gen: meta.gen + run.to_u32(), flags: meta.flags | look, used_cols: std.num.max(meta.used_cols, now.col.to_u16()) })
+            now.printed += run
+            now.at += run
+            now.last = now.at - 1
+            if now.col == cols {
+                now.col = cols - 1
+                now.wrap = true
+            }
+            continue
+        }
+        let (first, digits): (u32, u64) = short_number(ahead, 2)
+        if ahead[1] != '[' || digits - 1 > 2 { break }
+        let mark: u64 = 2 + digits
+        if ahead[mark] == 'm' {
+            if first - 30 < 8 { now.style.fg = ui.tokens.PackedColor.ansi((first - 30).to_u8()) }
+            else if first == 38 || first == 48 || first == 58 { break }
+            else { apply_sgr_basic(mut now.style, first.to_u64()) }
+            now.known = false
+            now.at += mark + 1
+            continue
+        }
+        let (second, more): (u32, u64) = short_number(ahead, mark + 1)
+        if ahead[mark] != ';' || more - 1 > 2 { break }
+        let after: u64 = mark + 1 + more
+        if ahead[after] == 'H' {
+            let row: u64 = std.num.min(std.num.max(first.to_u64(), 1), rows) - 1
+            if row != now.row {
+                if held { break }
+                now.row = row
+                now.rip = top_rip + row
+            }
+            now.col = std.num.min(std.num.max(second.to_u64(), 1), cols) - 1
+            now.wrap = false
+            now.at += after + 1
+            if now.rip >= rows_cap { break }
+            now.from = (if slots.len() > 0 { slots[now.rip].to_u64() } else { now.rip }) * cols
+            continue
+        }
+        let (colors, rest): (u64, u64) = style_words(now.style)
+        if first == 38 && (colors >> 32) | rest == 0 && !now.wrap && now.from + cols <= PAGE_CELLS && (std.buf.get<RowMeta>(p.meta, now.rip).flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) == 0 {
+            let after_words: Burst = p.print_colored(data, n, cols, pen, now)
+            if after_words.at != now.at {
+                now = after_words
+                look = if now.style_id != 0 { ROW_STYLED } else { 0 }
+                base = std.simd.u64x4.splat(ascii_cell_base_pen(now.style_id, false, pen))
+                if dirty.len() > 0 { dirty[now.row >> 6] = dirty[now.row >> 6] | (1 << (now.row & 63)) }
+                continue
+            }
+        }
+        if first == 38 || first == 48 {
+            let (red, reds): (u32, u64) = short_number(ahead, after + 1)
+            let (green, greens): (u32, u64) = short_number(ahead, after + 2 + reds)
+            let (blue, blues): (u32, u64) = short_number(ahead, after + 3 + reds + greens)
+            let end: u64 = after + 3 + reds + greens + blues
+            let marks: u8 = (ahead[after] ^ ';') | (ahead[after + 1 + reds] ^ ';') | (ahead[after + 2 + reds + greens] ^ ';') | (ahead[end] ^ 'm')
+            if second != 2 || marks != 0 || std.num.max(std.num.max(reds - 1, greens - 1), blues - 1) > 2 { break }
+            let color = ui.tokens.PackedColor.rgb(std.num.min(red, 255).to_u8(), std.num.min(green, 255).to_u8(), std.num.min(blue, 255).to_u8())
+            if first == 38 { now.style.fg = color } else { now.style.bg = color }
+            now.known = false
+            now.at += end + 1
+            continue
+        }
+        if ahead[after] != 'm' || first == 58 || second == 38 || second == 48 || second == 58 { break }
+        apply_sgr_basic(mut now.style, first.to_u64())
+        apply_sgr_basic(mut now.style, second.to_u64())
+        now.known = false
+        now.at += after + 1
+    }
+    now
+}
+
+/// Runs `take_burst` on each page the cursor goes to. Returns where it stopped: at `start` if it took nothing.
+@overflow(wrap)
+priv fn feed_burst(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u64) -> u64 {
+    if modes.origin || s.scroll_offset != 0 || start + BURST_BYTES > n { return start }
+    let loc: RowLoc = s.cursor_row_loc()
+    let pid: u64 = loc.page_id.to_u64()
+    let held: bool = s.pages.deferred_scroll > 0
+    let goes_on: bool = held && !modes.newline_mode && s.pages.defer_top == s.scroll_top && s.pages.defer_len == s.scroll_bottom - s.scroll_top + 1
+        && s.pages.pages[pid].is_live_used_trusted() && !s.pages.pages[pid].links.has_bindings
+    let turns: u64 = if goes_on { s.pages.deferred_scroll } else { 0 }
+    let pen: u64 = screen_pen_bits(s)
+    let now = Burst {
+        at: start, row: s.cursor.row, col: s.cursor.col, wrap: s.cursor.pending_wrap, rip: loc.row_in_page.to_u64(), from: loc.cell_off,
+        style: s.style, known: s.cached_page_epoch == s.pages.pages[pid].epoch && s.cached_page_id == loc.page_id, style_id: s.cached_style_id, printed: 0, last: 0,
+        ring: Ring { top: s.scroll_top, len: s.scroll_bottom - s.scroll_top + 1, head: s.pages.defer_head, turns, writes: s.pages.bot_write_gen },
+    }
+    loop {
+        now = s.pages.pages[pid].take_burst(mut s.dirty[0..if s.all_dirty { 0 } else { s.dirty.len() }], data, n, s.rows, s.cols, s.pages.rows_cap, now.rip - now.row, held, pen, now)
+        if now.rip < s.pages.rows_cap { break }
+        loc = s.pages.locate(s.live_abs_row(now.row))
+        pid = loc.page_id.to_u64()
+        now.rip = loc.row_in_page.to_u64()
+        now.from = loc.cell_off
+        now.known = false
+    }
+    if now.at == start { return start }
+    s.cursor.row = now.row
+    s.cursor.col = now.col
+    s.cursor.pending_wrap = now.wrap
+    s.cached_row = .Some(RowLoc { page_id: loc.page_id, row_in_page: now.rip.to_u32(), cell_off: now.from })
+    if now.printed > 0 {
+        s.generation += now.printed
+        s.last_cp = data[now.last].to_u32()
+        s.dirty_any = true
+    }
+    if now.ring.turns > turns {
+        s.pages.deferred_scroll = now.ring.turns
+        s.pages.defer_head = now.ring.head
+        s.pages.defer_bot = now.rip - now.ring.top
+        s.pages.bot_write_gen = now.ring.writes
+        s.generation += (now.ring.turns - turns) * (2 * now.ring.len - 1)
+        if now.ring.len == s.rows { s.evicted_rows += now.ring.turns - turns }
+    }
+    s.style = now.style
+    s.cached_style_id = now.style_id
+    s.cached_page_id = loc.page_id
+    s.cached_page_epoch = if now.known { s.pages.pages[pid].epoch } else { 0 }
+    s.cached_ascii_base = ascii_cell_base_pen(now.style_id, false, pen)
+    s.cached_erase_raw = if now.style.bg.is_default() { 0 } else { now.style.erase_cell_raw() }
+    now.at
+}

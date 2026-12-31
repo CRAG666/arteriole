@@ -30,7 +30,7 @@ prepare() {
   tar -xzf blood-$_blood-linux-*.tar.gz -C toolchain
   # Blood wants its cache outside of the checkout it builds: this makes the copy one of its own
   git init -q "$pkgname"
-  cp -r "$startdir"/../{*.blood,package.lock,arteriole.profdata,shaders} "$pkgname/"
+  cp -r "$startdir"/../{*.blood,package.lock,arteriole.profdata,shaders,vt} "$pkgname/"
 }
 
 build() {
@@ -47,5 +47,6 @@ package() {
   cd "$pkgname"
   install -Dm755 arteriole -t "$pkgdir/usr/bin"
   install -d "$pkgdir/usr/share/arteriole"
-  cp -r --no-preserve=ownership *.blood package.lock arteriole.profdata shaders "$pkgdir/usr/share/arteriole/"
+  cp -r --no-preserve=ownership *.blood package.lock arteriole.profdata shaders vt "$pkgdir/usr/share/arteriole/"
+  rm "$pkgdir"/usr/share/arteriole/vt/*_tests.blood
 }

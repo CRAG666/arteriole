@@ -1,0 +1,63 @@
+/// The width of every scalar that `utf8_fast_width_general` accepts whatever comes before it, and the loop
+/// that prints with them.
+namespace vt
+
+/// The cells each scalar takes, two bits per scalar; 0 for the ones that need care.
+priv const SCALAR_WIDTHS: [u64; 4096] = scalar_widths()
+priv const LAST_SCALAR: u32 = 0x1_FFFF
+/// The length of a sequence by the high half of its first byte, four bits each.
+priv const UTF8_LENGTHS: u64 = 0x4322_2222_2222_2222
+/// By length of the sequence: the fixed bits of its bytes, their value, the bits of its scalar and the lowest one.
+priv const UTF8_SHAPES: [u32; 32] = [
+    0, 1, 0, 0, 0, 1, 0, 0, 0xC0E0, 0x80C0, 0x7FF, 0x80, 0xC0C0F0, 0x8080E0, 0xFFFF, 0x800,
+    0xC0C0C0F8, 0x808080F0, 0x1F_FFFF, 0x10000, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0,
+]
+
+/// Leaves out the scalars that need care, and ancient scripts to stay under the compiler's limit of steps.
+priv fn scalar_widths() -> [u64; 4096] {
+    let bits: [u64; 4096] = [0; 4096]
+    for cp in 0xA0..LAST_SCALAR + 1 {
+        if cp == 0x200D || cp == 0xFE0F || (cp >= 0x300 && cp <= 0x36F) || (cp >= 0xD800 && cp <= 0xDFFF) || (cp >= 0x12000 && cp <= 0x1CFFF) { continue }
+        let ideograph = (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7A3)
+        let private = cp >= 0xE000 && cp <= 0xF8FF
+        let width: u64 = if ideograph { 2 } else if private { 1 } else { utf8_fast_width_general(cp, true) }
+        bits[(cp >> 5).to_u64()] |= width << ((cp & 31) * 2).to_u64()
+    }
+    bits
+}
+
+/// What `print_scalars` did: the next byte and column, the characters printed and the last one.
+@derive(Copy)
+priv struct Scalars { next: u64, col: u64, printed: u64, last: u32 }
+
+/// Prints scalars beyond ASCII into the cells of a row until one needs care or the row is almost full.
+/// Writes a second half for every one, wide or not, to have no branch: the next scalar covers it.
+@overflow(wrap)
+priv fn print_scalars(mut cells: [u64], data: [u8], start: u64, n: u64, col0: u64, base: u64) -> Scalars {
+    let half: u64 = WIDE_TAIL << CELL_WIDTH_SHIFT
+    let next: u64 = start
+    let col: u64 = col0
+    let printed: u64 = 0
+    let beside: u64 = 0
+    while next + 16 <= n && col + 1 < cells.len() {
+        let word: u32 = std.simd.u32x4.load(data, next).lane(0)
+        let len: u64 = (UTF8_LENGTHS >> ((word >> 2) & 60).to_u64()) & 7
+        let whole: u32 = ((word & 0xFF) << 18) | ((word & 0x3F00) << 4) | ((word >> 10) & 0xFC0) | ((word >> 24) & 0x3F)
+        let cp: u32 = (whole >> (24 - len * 6).to_u32()) & UTF8_SHAPES[len * 4 + 2]
+        if word & UTF8_SHAPES[len * 4] != UTF8_SHAPES[len * 4 + 1] || cp < UTF8_SHAPES[len * 4 + 3] || cp > LAST_SCALAR { break }
+        let width: u64 = (SCALAR_WIDTHS[(cp >> 5).to_u64()] >> ((cp & 31) * 2).to_u64()) & 3
+        if width == 0 { break }
+        beside = cells[col + 1]
+        cells[col] = base | cp.to_u64() | ((width - 1) << CELL_WIDTH_SHIFT)
+        cells[col + 1] = base | half
+        col += width
+        next += len
+        printed += 1
+    }
+    let last: u64 = 0
+    if printed > 0 {
+        last = cells[col - 1]
+        if (last >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK == WIDE_TAIL { last = cells[col - 2] } else { cells[col] = beside }
+    }
+    Scalars { next, col, printed, last: (last & CELL_SCALAR_MASK).to_u32() }
+}
