@@ -27,6 +27,8 @@ prepare() {
   rm -rf toolchain "$pkgname"
   mkdir -p toolchain "$pkgname"
   tar -xzf blood-$_blood-linux-*.tar.gz -C toolchain
+  # Blood wants its cache outside of the checkout it builds: this makes the copy one of its own
+  git init -q "$pkgname"
   cp -r "$startdir"/../{*.blood,package.lock,arteriole.profdata,shaders} "$pkgname/"
 }
 
