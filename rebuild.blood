@@ -6,7 +6,7 @@
 namespace arteriole
 
 const SAVED: u32 = 0x88
-const BUILD: str = "from=$${3:-config.blood}; mkdir -p \"$$1\" && cd \"$$1\" && exec 9>.build.lock && flock 9 || exit; own=$$3; if [ \"$$own\" ]; then rm -f *.blood; cp -r /usr/share/arteriole/* . || exit; fi; [ \"$$2\" = retry ] && rm -f .config.built; set --; [ -f arteriole.profdata ] && set -- --pgo use=arteriole.profdata; until cmp -s \"$$from\" .config.built; do cp \"$$from\" .config.built; [ \"$$own\" ] && cp .config.built config.blood; if blood build --release \"$$@\" -o .arteriole.new >build.log 2>&1; then mv .arteriole.new arteriole; continue; fi; cmp -s \"$$from\" .config.built || continue; command -v notify-send >/dev/null && notify-send 'arteriole: config.blood' \"$$(head -c 500 build.log)\"; exit; done"
+const BUILD: str = "from=$${3:-config.blood}; mkdir -p \"$$1\" && cd \"$$1\" && exec 9>.build.lock && flock 9 || exit; own=$$3; if [ \"$$own\" ]; then rm -f *.blood; cp -r /usr/share/arteriole/* . || exit; fi; [ \"$$2\" = retry ] && rm -f .config.built; set --; [ -f arteriole.profdata ] && set -- --pgo use=arteriole.profdata; until cmp -s \"$$from\" .config.built; do cp \"$$from\" .config.built || exit; [ \"$$own\" ] && cp .config.built config.blood; if blood build --release \"$$@\" -o .arteriole.new >build.log 2>&1; then mv .arteriole.new arteriole; continue; fi; cmp -s \"$$from\" .config.built || continue; command -v notify-send >/dev/null && notify-send 'arteriole: config.blood' \"$$(head -c 500 build.log)\"; exit; done"
 
 pub struct Rebuild { pub fd: i32, exe: str, dir: str, config: str, own: bool, tried: i64 }
 
