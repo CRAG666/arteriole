@@ -3,7 +3,7 @@
 # With `blood` in the PATH, a copy of config.blood in ~/.config/arteriole rebuilds your own arteriole on each change.
 pkgname=arteriole
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Small, fast terminal for Wayland with kitty images, written in Blood'
 arch=(x86_64 aarch64)
 license=(AGPL-3.0-only)
@@ -15,11 +15,12 @@ optdepends=('libnotify: notifications'
             'vulkan-icd-loader: painting on the GPU')
 options=(!lto !debug)
 _blood=0.0.28
-source=(arteriole.desktop)
+source=(arteriole.desktop arteriole.svg)
 source_x86_64=("https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-x86_64.tar.gz")
 source_aarch64=("https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-arm64.tar.gz")
 noextract=("blood-$_blood-linux-x86_64.tar.gz" "blood-$_blood-linux-arm64.tar.gz")
-sha256sums=(c391d2e16c728e1ccd479936e8f6c58db93cf06e4cecde6eea4e13737eb722d4)
+sha256sums=(3a29f972f5895962c69e670ad876fe614cdb323162b7c668f3f3ed53850d010a
+            a04f0c5455feb304de5b834ab79ad64f945cf9a5eec892d3d2fc8eba1b7697f8)
 sha256sums_x86_64=(6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b)
 sha256sums_aarch64=(657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce)
 
@@ -42,6 +43,7 @@ build() {
 
 package() {
   install -Dm644 arteriole.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 arteriole.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
   cd "$pkgname"
   install -Dm755 arteriole -t "$pkgdir/usr/bin"
   install -d "$pkgdir/usr/share/arteriole"
