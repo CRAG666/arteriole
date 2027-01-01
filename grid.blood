@@ -33,6 +33,8 @@ pub struct Grid {
     pub rows: u64
     pub base: u64
     pub cells: Vec<Cell>
+    /// By slot: whether its cells are built. After a rest only the rows that are painted are.
+    built: Vec<bool>
     keys: Vec<vt.RowKey>
     palette: Vec<u32>
     pub fg: u32
@@ -65,17 +67,18 @@ pub fn palette_of(t: Theme) -> vt.Palette {
 
 pub fn Grid.new() -> Grid {
     Grid {
-        cols: 0, rows: 0, base: 0, cells: [], keys: [], palette: [], fg: 0, bg: 0, cursor: 0, selection: 0, selected_text: 0,
+        cols: 0, rows: 0, base: 0, cells: [], built: [], keys: [], palette: [], fg: 0, bg: 0, cursor: 0, selection: 0, selected_text: 0,
         dirty: [], used: [], moved: false, left: 0, top: 0, alternate: false,
     }
 }
 
 fn blank_cells(n: u64) -> Vec<Cell> { Vec.filled(n, Cell { glyph: 0, fg: 0, bg: 0, deco: 0 }) }
 
-/// Frees the cells; the next `sync` builds them again.
+/// Frees the cells. Each row is built again when it is next painted.
 pub fn Grid.rest(mut g: Grid, mut glyphs: Glyphs) {
     for c in g.cells { glyphs.release(c.glyph) }
     g.cells = []
+    g.built = Vec.filled(g.rows, false)
 }
 
 /// Drops every cell. Call it after the glyph cache was rebuilt or the grid changed size.
@@ -84,6 +87,7 @@ pub fn Grid.reset(mut g: Grid, rows: u64, cols: u64) {
     g.cols = cols
     g.base = 0
     g.cells = blank_cells(rows * cols)
+    g.built = Vec.filled(rows, false)
     g.keys = Vec.filled(rows, vt.RowKey.new(vt.RowId.new(std.u64.MAX), vt.RowGen.new(0)))
     g.dirty = Vec.filled(rows, Span { from: 0, to: cols.to_u16() })
     g.used = Vec.filled(rows, cols.to_u16())
@@ -164,21 +168,29 @@ pub fn Grid.sync(mut g: Grid, t: vt.Terminal, fonts: [text.font.Face], maps: [[u
     }
     let stride = if alternate { t.alt.pages.row_id_stride } else { t.primary.pages.row_id_stride }
     g.follow(t.row_id(0), stride)
-    let rested = g.cells.len() == 0
-    if rested { g.cells = blank_cells(g.rows * g.cols) }
+    if g.cells.len() == 0 { g.cells = blank_cells(g.rows * g.cols) }
     for row in 0..g.rows {
         let key = t.row_key(row)
         let slot = g.slot(row)
-        let changed = g.keys[slot] != key
-        if changed || rested {
-            g.keys[slot] = key
-            let span = if alternate { g.build(t.alt, row, slot, fonts, mut glyphs) } else { g.build(t.primary, row, slot, fonts, mut glyphs) }
-            if rested { span = Span { from: 0, to: g.cols.to_u16() } }
-            if changed { g.dirty[slot] = g.dirty[slot].join(span) }
-            glyphs.forget_fonts(maps, FONT_BATCH)
-        }
+        if g.keys[slot] == key { continue }
+        g.keys[slot] = key
+        let span = if alternate { g.build(t.alt, row, slot, fonts, mut glyphs) } else { g.build(t.primary, row, slot, fonts, mut glyphs) }
+        g.dirty[slot] = g.dirty[slot].join(if g.built[slot] { span } else { Span { from: 0, to: g.cols.to_u16() } })
+        g.built[slot] = true
+        glyphs.forget_fonts(maps, FONT_BATCH)
     }
     glyphs.forget_fonts(maps, 1)
+}
+
+/// Builds the rows that are about to be painted and whose cells a rest dropped. Call it after `sync`.
+pub fn Grid.complete(mut g: Grid, t: vt.Terminal, fonts: [text.font.Face], maps: [[u8]], mut glyphs: Glyphs) needs { Sys } {
+    for row in 0..g.rows {
+        let slot = g.slot(row)
+        if g.built[slot] || g.dirty[slot].to == 0 { continue }
+        let _ = if g.alternate { g.build(t.alt, row, slot, fonts, mut glyphs) } else { g.build(t.primary, row, slot, fonts, mut glyphs) }
+        g.built[slot] = true
+        glyphs.forget_fonts(maps, 1)
+    }
 }
 
 fn Grid.color(g: Grid, c: vt.Color, default: u32) -> u32 {
@@ -236,6 +248,7 @@ fn Grid.build(mut g: Grid, s: vt.Screen, row: u64, slot: u64, fonts: [text.font.
             let style = vt.resolve_cell_style(c, s.pages.pages[page].styles.get(c.style_id()))
             look = g.paint(style)
             font_style = (if style.has_attr(vt.ATTR_BOLD) { 1 } else { 0 }) | (if style.has_attr(vt.ATTR_ITALIC) { 2 } else { 0 })
+            glyphs.want(font_style)
         }
         let glyph: u32 = 0
         if config.LIGATURES && part == shape.1 && tag < vt.TAG_GRAPHEME && c.codepoint() > 32 {

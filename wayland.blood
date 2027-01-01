@@ -119,6 +119,9 @@ pub struct Window {
     gpu: u64
     linear: bool
     dmabuf_version: u32
+    /// Nothing moves: the next sleep gives back what comes again from the files. `idle` is its room.
+    pub resting: bool
+    idle: Vec<(u64, u64)>
 }
 
 fn role_index(role: Role) -> u64 {

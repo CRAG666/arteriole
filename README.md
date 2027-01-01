@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/arteriole.svg" width="100%" alt="arteriole, a fast terminal for Wayland that rests in 1.5 MB of memory, written in Blood">
+  <img src="assets/arteriole.svg" width="100%" alt="arteriole, a fast terminal for Wayland that rests in 600 KB of memory, written in Blood">
 </p>
 
 # arteriole: a fast, lightweight terminal emulator for Wayland
 
-**arteriole is a small terminal emulator for Linux and Wayland, written in [Blood](https://blood-lang.org/). It shows kitty images, ligatures and color emoji, paints on the CPU or on the GPU with Vulkan, and rests in 1.5 MB of memory.**
+**arteriole is a small terminal emulator for Linux and Wayland, written in [Blood](https://blood-lang.org/). It shows kitty images, ligatures and color emoji, paints on the CPU or on the GPU with Vulkan, and rests in 600 KB of memory.**
 
 It follows [st](https://st.suckless.org/): one window, one shell, and a configuration that is source code. Save it and arteriole rebuilds itself.
 
@@ -95,6 +95,7 @@ arteriole [--title=TITLE] [--class=CLASS] [--working-directory=DIR] [-e] [COMMAN
 
 - **Images in the terminal:** the kitty graphics protocol, with animations and Unicode placeholders, and Sixel.
 - **Sharp text:** subpixel rendering, ligatures, color emoji and fractional scaling.
+- **Little memory:** each row of the window is a surface of its own. Only the rows that change take pixels, and they go back as soon as the compositor has its copy. Scrolling moves the rows, it does not paint them again.
 - **CPU or GPU:** the CPU paints by default because it uses less memory. Set `USE_GPU` to paint with Vulkan. If the GPU can't be used, arteriole goes back to the CPU.
 - **Made for Wayland:** it speaks the protocol itself, without a toolkit or libwayland.
 - **Made for terminal programs:** the kitty keyboard protocol, synchronized output, hyperlinks (OSC 8), clipboard (OSC 52) and resize reports.
@@ -105,19 +106,22 @@ arteriole [--title=TITLE] [--class=CLASS] [--working-directory=DIR] [-e] [COMMAN
 ## Numbers
 
 <p align="center">
-  <img src="assets/numbers.svg" width="100%" alt="1.5 MB of resident memory at rest, 0.16 ms of CPU for each key, about 200 MB/s of output, and a 2.2 MB program">
+  <img src="assets/numbers.svg" width="100%" alt="600 KB of resident memory at rest, 0.09 ms of CPU for each key, about 200 MB/s of output, and a 2.2 MB program">
 </p>
 
 | What | Result |
 | --- | --- |
-| Memory at rest (RSS) | 1.5 MB |
-| Memory while it paints (RSS) | 7–11 MB, of which about 8 MB is the image of the window |
+| Memory at rest (RSS) | 600 KB |
+| Memory while you type (RSS) | 2.1 MB |
+| Memory while the whole window changes (RSS) | 8 MB more, the pixels of the rows that change, until 50 ms after they stop |
+| Address space (virtual) | 11 MB, plus the files of the bold, italic, emoji and CJK fonts once a character needs them |
 | CPU at rest | 0% |
-| CPU for each key typed | 0.16 ms |
-| 41 MB of colored text | 0.18–0.22 s |
+| CPU for each key typed | 0.09 ms |
+| First key after a pause | on the screen in 1.7 ms |
+| 41 MB of colored text | 0.21–0.23 s |
 | Size of the program | 2.2 MB |
 
-Measured on an Intel i7-9750H with a 1908×1068 window, painting on the CPU, against a simulated Wayland compositor. Your numbers will change with your machine, window and fonts.
+Measured on an Intel i7-9750H with a 1908×1068 window, painting on the CPU, against a simulated Wayland compositor. Your numbers will change with your machine, window and fonts. Most of the memory while you type is code of the program and of libc, which other programs share.
 
 ## Limits
 

@@ -20,14 +20,20 @@ pub fn Screen.upgrade(mut s: Screen, mut w: Window) needs { Vk, Sys, std.Unsafe,
     }
 }
 
-pub fn Screen.resize(mut s: Screen, mut w: Window, g: Grid) needs { Vk, Sys, std.Unsafe } fails { HostError } {
-    if s.gpu.len() > 0 { s.gpu[0].resize(mut w)? } else { s.cpu.resize(mut w, g)? }
+/// `cell` is the height of a row in pixels. The window is what the compositor gave it, whatever
+/// the rows on top of it reach.
+pub fn Screen.resize(mut s: Screen, mut w: Window, g: Grid, cell: u64) needs { Vk, Sys, std.Unsafe } fails { HostError } {
+    w.send(w.xdg, 3, [0, 0, w.logical.0, w.logical.1])
+    if s.gpu.len() > 0 { s.gpu[0].resize(mut w)? } else { s.cpu.resize(mut w, g, cell)? }
 }
 
-pub fn Screen.released(mut s: Screen, id: u32) {
+pub fn Screen.released(mut s: Screen, id: u32) needs { Sys } {
     s.cpu.released(id)
     for g in mut s.gpu { g.released(id) }
 }
+
+/// After a pause the pixels go back, but those of the rows that are likely to change next.
+pub fn Screen.settle(mut s: Screen) needs { Sys } { s.cpu.settle(WARM_ROWS) }
 
 pub fn Screen.rest(mut s: Screen) needs { Sys } { s.cpu.rest() }
 

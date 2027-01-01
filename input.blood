@@ -246,6 +246,10 @@ pub fn Window.wait(mut w: Window, pty: i32, pty_events: i16, extra: [i32; 2], de
         -1
     }
     let count = watches.len()
+    if w.resting && w.inputs.len() == 0 {
+        w.resting = false
+        give_back(mut w.idle)
+    }
     let _ = Sys.poll(mut watches, count, if w.inputs.len() > 0 { 0 } else { timeout })
     let sending = watches.view_of()[5..watches.len()].to_vec()
     if watches[0].ready != 0 { w.receive() }
@@ -277,14 +281,19 @@ pub fn Window.set_title(mut w: Window, title: str) {
     w.send_text(w.toplevel, 2, std.bytes.to_str(bytes.view_of()[0..end]) ?? "")
 }
 
-/// Attaches a finished buffer, reports the changed rows and asks for the next frame signal.
-pub fn Window.present(mut w: Window, buffer: u32, areas: [Area]) {
+/// Shows what was attached since the last time and asks for the next frame signal.
+pub fn Window.show(mut w: Window) {
     let done = w.new_id(.FrameDone)
     w.send(w.surface, 3, [done])
-    w.send(w.surface, 1, [buffer, 0, 0])
-    for a in areas { w.send(w.surface, 9, [a.x, a.y, a.w, a.h]) }
     w.send(w.viewport, 2, [w.logical.0, w.logical.1])
     w.send(w.surface, 6, [])
+}
+
+/// Attaches a finished buffer, reports the changed rows and shows it.
+pub fn Window.present(mut w: Window, buffer: u32, areas: [Area]) {
+    w.send(w.surface, 1, [buffer, 0, 0])
+    for a in areas { w.send(w.surface, 9, [a.x, a.y, a.w, a.h]) }
+    w.show()
 }
 
 pub fn unix_address(path: str) -> std.bytes.Bytes {
@@ -314,7 +323,7 @@ pub fn Window.open(title: str, class: str) -> Window needs { Sys, std.Unsafe, st
         keymap: Keymap.new(), compose: Compose.new(), repeat_rate: 25, repeat_delay: 400,
         repeat: .None, offers: [], clip_offer: 0, primary_offer: 0, clip_source: 0, primary_source: 0,
         clip_text: [], primary_text: [], paste_fd: -1, paste: [], sends: [], inputs: [], entered: 0, pointer_hidden: false,
-        formats: 0, formats_size: 0, gpu: 0, linear: false, dmabuf_version: 0,
+        formats: 0, formats_size: 0, gpu: 0, linear: false, dmabuf_version: 0, resting: false, idle: [],
     }
     w.send(1, 1, [2])
     w.settle()

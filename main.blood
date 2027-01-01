@@ -23,6 +23,8 @@ const STYLES: [(str, str); 4] = [
 const SIGCHLD: i32 = 17
 const SIG_IGN: u64 = 1
 const IDLE_NS: u64 = 1_000_000_000
+/// After this long without a frame the pixels of the window go back: the compositor has its copy.
+const SETTLE_NS: u64 = 50_000_000
 const COMPRESS_PAGES: u64 = 4
 const SYNC_LIMIT_NS: u64 = 150_000_000
 /// A program that asks without reading the answers loses the rest.
@@ -102,6 +104,7 @@ struct App {
     command_at: u64
     old_slot: u64
     idle_at: Option<u64>
+    settle_at: Option<u64>
     /// When to give back what a flood left, even if something keeps moving on the screen.
     trim_at: Option<u64>
     held: vt.MouseButton
@@ -116,32 +119,65 @@ fn map_file(path: str) -> std.ReadMap needs { std.os.Libc } {
     try { std.os.mmap_ro(path)? } catch { std.os.Errno { .. } => std.ReadMap.empty() }
 }
 
+fn unmap(move map: std.ReadMap) needs { std.os.Libc } { map.close() catch { std.os.Errno { .. } => () } }
+
 /// Maps a font file, or the closest one fontconfig knows for `pattern`.
 fn map_font(path: str, pattern: str) -> std.ReadMap needs { std.os.Libc, std.sys.Process } {
     let map = map_file(path)
     if map.len() > 0 { return map }
-    map.close() catch { std.os.Errno { .. } => () }
+    unmap(move map)
     let ask = std.sys.command("fc-match")
     ask.args = ["-f", "%{file}", pattern.clone()]
     let found = std.sys.Process.run(ask) catch { _ => return std.ReadMap.empty() }
     map_file(found.stdout)
 }
 
-fn start(maps: [std.ReadMap], move o: Options, move rebuild: Rebuild) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
-    let files: Vec<[u8]> = []
-    for m in maps { files.push(m.view_of()) }
-    let fonts: Vec<text.font.Face> = []
-    for i in 0..files.len() {
-        let face: Option<text.font.Face> = try { .Some(text.font.Face.from_bytes(files[i])?) } catch { text.font.Error { .. } => .None }
-        if face is .None && i > 0 && i < STYLES.len() {
-            face = try { .Some(text.font.Face.from_bytes(files[0])?) } catch { text.font.Error { .. } => .None }
-        }
+/// A font for each style and then for each file of `config.FALLBACK`. The main one stands in for
+/// those whose file is not mapped yet, is missing or cannot be read.
+fn faces_of(maps: [std.ReadMap]) -> Vec<text.font.Face> from { maps } fails { HostError } {
+    let faces: Vec<text.font.Face> = []
+    for i in 0..maps.len() {
+        let face: Option<text.font.Face> = try { .Some(text.font.Face.from_bytes(maps[i].view_of())?) } catch { text.font.Error { .. } => .None }
+        if face is .None { face = try { .Some(text.font.Face.from_bytes(maps[0].view_of())?) } catch { text.font.Error { .. } => .None } }
         match move face {
-            .Some(f) => fonts.push(move f),
-            .None => if i == 0 { fail HostError { what: "cannot read font ${config.FONT}" } },
+            .Some(f) => faces.push(move f),
+            .None => fail HostError { what: "cannot read font ${config.FONT}" },
         }
     }
-    run(fonts, files, move o, move rebuild)?
+    faces
+}
+
+fn files_of(maps: [std.ReadMap]) -> Vec<[u8]> from { maps } {
+    let files: Vec<[u8]> = []
+    for i in 0..maps.len() { if maps[i].len() > 0 { files.push(maps[i].view_of()) } }
+    files
+}
+
+/// The terminal and its window. They outlive the fonts, which are read again when a file joins them.
+struct Session { a: App, w: Window, rebuild: Rebuild, desktop: Desktop }
+
+/// Only the main font is mapped at first. The file of each other one is mapped when a character
+/// first needs it.
+fn start(move o: Options, move rebuild: Rebuild) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+    let maps: Vec<std.ReadMap> = [map_font(STYLES[0].0, STYLES[0].1)]
+    for _ in 1..STYLES.len() + config.FALLBACK.len() { maps.push(std.ReadMap.empty()) }
+    let wrong = try {
+        run(mut maps, move o, move rebuild)?
+        ""
+    } catch {
+        HostError { what } => what
+    }
+    for map in move maps { unmap(move map) }
+    if wrong.len() > 0 { fail HostError { what: wrong } }
+}
+
+fn run(mut maps: Vec<std.ReadMap>, move o: Options, move rebuild: Rebuild) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+    let s = open(faces_of(maps)?, move o, move rebuild)?
+    while serve(mut s.a, mut s.w, mut s.rebuild, mut s.desktop, faces_of(maps)?, files_of(maps))? is .Some(at) {
+        let file = if at < STYLES.len() { map_font(STYLES[at].0, STYLES[at].1) } else { map_file(config.FALLBACK[at - STYLES.len()]) }
+        unmap(std.mem.replace(mut maps[at], move file))
+        s.a.glyphs.found[at] = true
+    }
 }
 
 pub fn main() -> u8 {
@@ -149,11 +185,8 @@ pub fn main() -> u8 {
         let args: Vec<str> = std.os.args()
         let rebuild = Rebuild.find()
         rebuild.defer_to_own(args)
-        let maps: Vec<std.ReadMap> = []
-        for style in STYLES { maps.push(map_font(style.0, style.1)) }
-        for path in config.FALLBACK { maps.push(map_file(path)) }
-        let code: u8 = try {
-            start(maps, options(args)?, move rebuild)?
+        try {
+            start(options(args)?, move rebuild)?
             0
         } catch {
             HostError { what } => {
@@ -161,15 +194,15 @@ pub fn main() -> u8 {
                 1
             }
         }
-        for m in move maps { m.close() catch { std.os.Errno { .. } => () } }
-        code
     }
 }
 
-fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Rebuild) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+fn open(fonts: [text.font.Face], move o: Options, move rebuild: Rebuild) -> Session needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
     if o.dir.len() > 0 { enter(o.dir)? }
     let w = Window.open(if o.title.len() > 0 { o.title } else { "arteriole" }, o.class)?
     let glyphs = Glyphs.new()
+    glyphs.found = Vec.filled(fonts.len(), false)
+    glyphs.found[0] = true
     glyphs.resize(fonts, config.FONT_SIZE * w.scale)
     if w.pixels().0 == 0 {
         let width = (config.COLS * glyphs.size.w).to_f32() / w.scale + 2.0 * config.PADDING
@@ -189,7 +222,7 @@ fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Reb
         term, glyphs, grid: Grid.new(), screen: Screen.new(), images: Images.new(), frame_at: .None, pty: tty_spawn(argv, config.ROWS, config.COLS)?,
         tx: std.bytes.Bytes.new(), copied: [], replied: 0, title: .None, titled: o.title.len() > 0, notice: ("", ""), noticed_at: 0, sent: 0, events: [], chunk: Vec.filled(READ_SIZE, 0), tail: [], block: false, zoom: config.FONT_SIZE, scale: w.scale,
         overlay: Overlay { cursor_row: 0, cursor_col: 0, cursor_shape: 0, sel_first: 0, sel_last: 0, selected: false },
-        focused: true, frame_due: true, dirty: true, recolor: true, sync_since: .None, idle_at: .None, trim_at: .None, fed: 0, read_at: 0, drawn_at: 0, hold: .None,
+        focused: true, frame_due: true, dirty: true, recolor: true, sync_since: .None, idle_at: .None, settle_at: .None, trim_at: .None, fed: 0, read_at: 0, drawn_at: 0, hold: .None,
         command_at: 0, old_slot: 0, held: .None, clicks: 0,
         clicked_at: 0, wheel: 0.0, last_cell: (0, 0), done: false,
     }
@@ -198,8 +231,23 @@ fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Reb
     let _ = Sys.prctl(PR_SET_TIMERSLACK, 1)
     let _ = Sys.signal(SIGCHLD, SIG_IGN)
     rebuild.watch()
+    Session { a, w, rebuild, desktop }
+}
+
+/// Runs until the window closes, or until a character needs a font whose file is not mapped yet:
+/// then it returns which one, to be called again with it.
+fn serve(mut a: App, mut w: Window, mut rebuild: Rebuild, mut desktop: Desktop, fonts: [text.font.Face], maps: [[u8]]) -> Option<u64> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, Sys, Tty, Vk, std.Unsafe } fails { HostError } {
+    if a.glyphs.wanted is .Some(_) {
+        a.glyphs.wanted = .None
+        a.glyphs.resize(fonts, a.zoom * w.scale)
+        a.grid.reset(a.grid.rows, a.grid.cols)
+        a.dirty = true
+        a.render(mut w, fonts, maps)?
+        if a.glyphs.wanted is .Some(at) { return .Some(at) }
+    }
     while !a.done && !w.closed {
         let deadline = a.idle_at
+        if a.settle_at is .Some(at) { deadline = .Some(std.num.min(at, deadline ?? std.u64.MAX)) }
         if a.trim_at is .Some(at) { deadline = .Some(std.num.min(at, deadline ?? std.u64.MAX)) }
         if a.sync_since is .Some(at) { deadline = .Some(std.num.min(at + SYNC_LIMIT_NS, deadline ?? std.u64.MAX)) }
         if a.hold is .Some(at) { deadline = .Some(std.num.min(at, deadline ?? std.u64.MAX)) }
@@ -224,8 +272,16 @@ fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Reb
             a.dirty = a.dirty || ticked.0
         }
         a.render(mut w, fonts, maps)?
+        if a.glyphs.wanted is .Some(at) { return .Some(at) }
+        if a.settle_at is .Some(at) {
+            if std.perf.now_ns() >= at {
+                a.settle_at = .None
+                a.screen.settle()
+                a.glyphs.forget_fonts(maps, 0)
+            }
+        }
         if a.trim_at is .Some(at) { if std.perf.now_ns() >= at { a.trim() } }
-        if a.idle_at is .Some(at) { if std.perf.now_ns() >= at { a.rest() } }
+        if a.idle_at is .Some(at) { if std.perf.now_ns() >= at { a.rest(mut w) } }
         if a.screen.waiting && !a.frame_due {
             w.flush()
             a.screen.upgrade(mut w)
@@ -235,6 +291,7 @@ fn run(fonts: [text.font.Face], maps: [[u8]], move o: Options, move rebuild: Reb
     }
     let _ = Sys.close(a.pty)
     if w.error.len() > 0 { fail HostError { what: w.error.clone() } }
+    .None
 }
 
 /// Puts on the light or the dark theme.
@@ -332,7 +389,7 @@ fn App.layout(mut a: App, mut w: Window, fonts: [text.font.Face], force: bool) n
         a.answer(mut w, false)
         a.flush()
     }
-    a.screen.resize(mut w, a.grid)?
+    a.screen.resize(mut w, a.grid, a.glyphs.size.h)?
     a.grid.touch(0, a.grid.rows)
     a.frame_due = true
     a.dirty = true
@@ -660,13 +717,13 @@ fn App.trim(mut a: App) {
 }
 
 /// Runs once the screen has been still for a second: returns every page that can be rebuilt or reread.
-fn App.rest(mut a: App) needs { Sys, std.sys.Fs, std.Unsafe } {
+fn App.rest(mut a: App, mut w: Window) needs { Sys } {
     a.idle_at = .None
     a.screen.rest()
     if a.screen.gpu.len() == 0 { a.grid.rest(mut a.glyphs) }
     a.images.rest()
     a.trim()
-    give_back()
+    w.resting = true
 }
 
 fn App.current_overlay(a: App) -> Overlay {
@@ -762,7 +819,7 @@ fn App.is_word(a: App, index: u64) -> bool {
     (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '_' || cp > 127
 }
 
-fn App.render(mut a: App, mut w: Window, fonts: [text.font.Face], maps: [[u8]]) needs { Vk, Sys, std.Unsafe, std.sys.Fs } fails { HostError } {
+fn App.render(mut a: App, mut w: Window, fonts: [text.font.Face], maps: [[u8]]) needs { Vk, Sys, std.Unsafe } fails { HostError } {
     if a.term.modes().sync_output {
         let since = a.sync_since ?? std.perf.now_ns()
         a.sync_since = .Some(since)
@@ -805,14 +862,20 @@ fn App.render(mut a: App, mut w: Window, fonts: [text.font.Face], maps: [[u8]]) 
         if a.fed > FLOOD_BYTES { a.trim_at = a.idle_at }
         return
     }
+    a.grid.complete(a.term, fonts, maps, mut a.glyphs)
+    if a.glyphs.wanted is .Some(_) {
+        a.dirty = true
+        return
+    }
     if a.screen.draw(mut w, mut a.grid, mut a.glyphs, mut a.images, a.term, a.overlay)? {
         a.frame_due = false
         let first = a.drawn_at == 0
         a.drawn_at = std.perf.now_ns()
         a.idle_at = .Some(a.drawn_at + IDLE_NS)
+        a.settle_at = .Some(a.drawn_at + SETTLE_NS)
         if a.fed > FLOOD_BYTES { a.trim_at = a.idle_at }
         a.fed = 0
-        if first { give_back() }
+        if first { w.resting = true }
     } else {
         a.dirty = true
     }

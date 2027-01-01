@@ -12,8 +12,17 @@ const FEW_CHANGES: u64 = 16
 const ENCODE_STEPS: u64 = 16384
 const PAGE: u64 = 4096
 const POOL_LIMIT: u64 = 0x7FFF_0000
-/// Heights a frame can scroll before its memory starts over: 8 windows of address space, not of RAM.
-const TRAVEL: u64 = 8
+/// For each row: the sheet the compositor still reads and the one being painted.
+const SHEETS_PER_ROW: u64 = 2
+/// A row keeps its pixels while it changes at least once in this many frames, and a sheet nobody
+/// uses keeps its memory for as many.
+const WARM_FRAMES: u64 = 2
+/// Rows of the last frame that stay ready after a pause, the cursor's first: typing changes it, and
+/// an editor its status line too.
+pub const WARM_ROWS: u64 = 3
+/// The compositor gives the scale in this many parts.
+const SCALE_PARTS: u64 = 120
+const UNPLACED: u64 = std.u64.MAX
 const OPAQUE: u32 = 0xFF00_0000
 const ARGB8888: u32 = 0
 const XRGB8888: u32 = 1
@@ -29,12 +38,30 @@ pub struct Overlay {
     pub selected: bool
 }
 
-/// An image of the whole window at offset `at` of the pool. The background is transparent and lies on
-/// a surface of its own, so rows without text take no memory. `shown` is the version of each row it
-/// holds, and `ink` how many pixels of it are painted; everything else is zero.
-///
-/// By slot, `painted` is the version last painted and `stale` the columns that changed since.
-struct Frame { buffer: u32, at: u64, busy: bool, shown: Vec<u64>, ink: Vec<u16>, painted: Vec<u64>, stale: Vec<Span> }
+/// A row of the window on a surface of its own, above one pixel of background stretched over the
+/// window. The compositor keeps what each row shows, so only the rows that change need pixels here,
+/// and scrolling moves the surfaces, not the pixels.
+@derive(Copy)
+struct Strip {
+    surface: u32
+    sub: u32
+    viewport: u32
+    /// The sheet with its pixels, or `NONE` once they were given back.
+    sheet: u32
+    /// Painted width on the screen, 0 while it shows nothing.
+    seen: u16
+    /// The line of the window it is at, and the line of its sheet shown there.
+    at: u64
+    from: u64
+    /// The frame that last painted it.
+    painted: u64
+}
+
+/// A piece of the pool as large as a row, with `ink` pixels of each line painted and the rest zero.
+/// `map` is where its memory is, 0 while it has none, and the compositor reads a `busy` one. `since`
+/// is the frame it was put aside in.
+@derive(Copy)
+struct Sheet { buffer: u32, strip: u32, ink: u16, busy: bool, map: u64, since: u64 }
 
 /// A finished letter: the cell it shows and the shape and colour of the cursor on it, 0 without one.
 /// `next` is the one after it with the same hash.
@@ -42,28 +69,40 @@ struct Frame { buffer: u32, at: u64, busy: bool, shown: Vec<u64>, ink: Vec<u16>,
 struct Stamp { cell: Cell, cursor: u32, next: u32 }
 
 pub struct Painter {
-    /// The second one is used only when the compositor still reads the first.
-    frames: [Frame; 2]
-    last: u64
-    /// Bytes of the pool each frame can scroll through.
-    room: u64
-    /// By slot; every change gets a new number, which 32 bits would run out of in two weeks.
-    versions: Vec<u64>
-    count: u64
-    /// Painted width of each row on the screen.
-    seen: Vec<u16>
-    under: u32
-    under_sub: u32
-    under_viewport: u32
+    /// By slot of the grid.
+    strips: Vec<Strip>
+    sheets: Vec<Sheet>
+    /// Sheets of no strip that the compositor does not read: the ones without memory, and the ones
+    /// with it from the oldest put aside to the newest.
+    free: Vec<u32>
+    spare: Vec<u32>
+    by_buffer: Map<u32, u32>
+    /// Painted width of each row in the frame being drawn.
+    inks: Vec<u16>
+    frame: u64
+    /// No frame came for a while: each sheet goes back as soon as the compositor has read it,
+    /// but those of the strips in `stay`.
+    settled: bool
+    stay: Vec<u32>
+    /// The strip with the cursor.
+    cursor: u32
     no_input: u32
     backdrop: u32
     backdrop_color: u32
-    map: u64
-    map_size: u64
+    pool: u32
+    /// The file of the pool, to map each sheet while it is in use.
+    fd: i32
+    sheet_size: u64
     width: u64
-    height: u64
     /// Bytes from one line of pixels to the next.
     stride: u64
+    rows: u64
+    /// Lines of pixels in a row.
+    cell: u64
+    /// Lines of pixels from one that falls on a whole logical pixel to the next, and the logical
+    /// pixels between them.
+    step: u64
+    unit: u64
     to_linear: Vec<f32>
     encode: Vec<u8>
     curve_keys: Vec<u64>
@@ -76,7 +115,6 @@ pub struct Painter {
     heads: Vec<u32>
     /// A row with pictures, put together before it is printed.
     band: Vec<u32>
-    pool: u32
     /// By channel and value: the opacity a colour needs over the background.
     need: Vec<u8>
     /// By opacity: what the background adds by itself, a byte for each channel.
@@ -86,20 +124,17 @@ pub struct Painter {
 fn linear_of(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
 fn srgb_of(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 } }
 
-fn Frame.new() -> Frame { Frame { buffer: 0, at: 0, busy: false, shown: [], ink: [], painted: [], stale: [] } }
-
 pub fn Painter.new() -> Painter {
     let to_linear: Vec<f32> = []
     for i in 0..256u64 { to_linear.push(linear_of(i.to_f32() / 255.0)) }
     let encode: Vec<u8> = []
     for i in 0..ENCODE_STEPS { encode.push((srgb_of(i.to_f32() / (ENCODE_STEPS - 1).to_f32()) * 255.0 + 0.5).to_u8()) }
     Painter {
-        frames: [Frame.new(), Frame.new()], last: 0, room: 0, versions: [], count: 0, seen: [], under: 0, under_sub: 0, under_viewport: 0,
-        no_input: 0, backdrop: 0, backdrop_color: 0, map: 0, map_size: 0, width: 0, height: 0, stride: 0, to_linear, encode,
-        curve_keys: Vec.filled(CURVES, std.u64.MAX), curves: Vec.filled(CURVES * CURVE_SIZE, 0.0), stamps: [], stamp_pixels: [], line: [], heads: [], band: [], pool: 0, need: [], through: [],
+        strips: [], sheets: [], free: [], spare: [], by_buffer: Map.new(), inks: [], frame: 0, settled: false, stay: [], cursor: NONE, no_input: 0, backdrop: 0, backdrop_color: 0,
+        pool: 0, fd: -1, sheet_size: 0, width: 0, stride: 0, rows: 0, cell: 0, step: 1, unit: 1, to_linear, encode,
+        curve_keys: Vec.filled(CURVES, std.u64.MAX), curves: Vec.filled(CURVES * CURVE_SIZE, 0.0), stamps: [], stamp_pixels: [], line: [], heads: [], band: [], need: [], through: [],
     }
 }
-
 fn Painter.linear(p: Painter, color: u32) -> [f32; 3] {
     [p.to_linear[(color >> 16 & 255).to_u64()], p.to_linear[(color >> 8 & 255).to_u64()], p.to_linear[(color & 255).to_u64()]]
 }
@@ -143,37 +178,53 @@ fn Painter.curve(mut p: Painter, fg: u32, bg: u32) -> u64 {
 }
 
 fn Painter.drop_pool(mut p: Painter, mut w: Window) needs { Sys } {
-    if p.map == 0 { return }
-    for i in 0..2u64 {
-        if p.frames[i].buffer != 0 { w.send(p.frames[i].buffer, 0, []) }
-        p.frames[i] = Frame.new()
+    if p.pool == 0 { return }
+    for sheet in p.sheets {
+        if sheet.buffer != 0 { w.send(sheet.buffer, 0, []) }
+        if sheet.map != 0 { let _ = Sys.munmap(sheet.map, p.sheet_size) }
     }
     w.send(p.pool, 1, [])
-    let _ = Sys.munmap(p.map, p.map_size)
-    p.map = 0
+    let _ = Sys.close(p.fd)
+    p.pool = 0
+    p.sheets = []
+    p.free = []
+    p.spare = []
+    p.by_buffer = Map.new()
+    for s in mut p.strips { s.sheet = NONE }
 }
 
 pub fn Painter.close(mut p: Painter, mut w: Window) needs { Sys } {
     p.drop_pool(mut w)
+    p.fit(mut w, 0)
+    if p.no_input != 0 { w.send(p.no_input, 0, []) }
     if p.backdrop != 0 { w.send(p.backdrop, 0, []) }
-    if p.under == 0 { return }
-    w.send(p.under_viewport, 0, [])
-    w.send(p.under_sub, 0, [])
-    w.send(p.under, 0, [])
 }
 
-/// The surface below the text: one pixel of background stretched over the window.
-fn Painter.open_under(mut p: Painter, mut w: Window) {
-    p.under = w.new_id(.Surface)
-    w.send(w.global(.Compositor), 0, [p.under])
-    p.under_viewport = w.new_id(.Viewport)
-    w.send(w.global(.Viewporter), 1, [p.under_viewport, p.under])
-    p.under_sub = w.new_id(.Subsurface)
-    w.send(w.global(.Subcompositor), 1, [p.under_sub, p.under, w.surface])
-    w.send(p.under_sub, 3, [w.surface])
-    p.no_input = w.new_id(.Region)
-    w.send(w.global(.Compositor), 1, [p.no_input])
-    w.send(p.under, 5, [p.no_input])
+/// Makes as many strips as there are rows. They let the pointer through to the window.
+fn Painter.fit(mut p: Painter, mut w: Window, rows: u64) {
+    while p.strips.len() > rows {
+        let last = p.strips.len() - 1
+        let s = p.strips[last]
+        p.leave(last)
+        w.send(s.viewport, 0, [])
+        w.send(s.sub, 0, [])
+        w.send(s.surface, 0, [])
+        p.strips.truncate(last)
+    }
+    if p.strips.len() < rows && p.no_input == 0 {
+        p.no_input = w.new_id(.Region)
+        w.send(w.global(.Compositor), 1, [p.no_input])
+    }
+    while p.strips.len() < rows {
+        let surface = w.new_id(.Surface)
+        w.send(w.global(.Compositor), 0, [surface])
+        let sub = w.new_id(.Subsurface)
+        w.send(w.global(.Subcompositor), 1, [sub, surface, w.surface])
+        let viewport = w.new_id(.Viewport)
+        w.send(w.global(.Viewporter), 1, [viewport, surface])
+        w.send(surface, 5, [p.no_input])
+        p.strips.push(Strip { surface, sub, viewport, sheet: NONE, seen: 0, at: UNPLACED, from: UNPLACED, painted: 0 })
+    }
 }
 
 /// One pixel with its own memory, which outlives the pool.
@@ -198,49 +249,111 @@ fn stride_of(width: u64) -> u64 {
     if line > PAGE && whole - line <= line / 8 { whole } else { line }
 }
 
-pub fn Painter.resize(mut p: Painter, mut w: Window, g: Grid) needs { Sys, std.Unsafe } fails { HostError } {
+fn common_divisor(a: u64, b: u64) -> u64 {
+    let big = a
+    let small = b
+    while small != 0 {
+        let rest = big % small
+        big = small
+        small = rest
+    }
+    big
+}
+
+/// `cell` is the height of a row in pixels. The pool is a file: a sheet takes memory, and room among
+/// the addresses of the program, only while it is painted and read.
+pub fn Painter.resize(mut p: Painter, mut w: Window, g: Grid, cell: u64) needs { Sys, std.Unsafe } fails { HostError } {
     let size = w.pixels()
-    if p.under == 0 { p.open_under(mut w) }
     w.send(w.viewport, 2, [w.logical.0, w.logical.1])
-    w.send(p.under_viewport, 2, [w.logical.0, w.logical.1])
-    w.send(p.under, 6, [])
-    let same = p.map != 0 && p.width == size.0.to_u64() && p.height == size.1.to_u64()
-    if same && p.seen.len() == g.rows { return }
+    for s in mut p.strips {
+        s.at = UNPLACED
+        s.from = UNPLACED
+    }
+    let parts = std.f32.round(w.scale * SCALE_PARTS.to_f32()).to_u64()
+    let step = parts / common_divisor(parts, SCALE_PARTS)
+    if p.pool != 0 && p.width == size.0.to_u64() && p.rows == g.rows && p.cell == cell && p.step == step { return }
     p.drop_pool(mut w)
     p.width = size.0.to_u64()
-    p.height = size.1.to_u64()
-    p.versions = Vec.filled(g.rows, 0)
-    p.seen = Vec.filled(g.rows, p.width.to_u16())
+    p.rows = g.rows
+    p.cell = cell
+    p.step = step
+    p.unit = step * SCALE_PARTS / parts
     p.stride = stride_of(p.width)
-    let bytes = p.stride * p.height
-    if bytes * 2 > POOL_LIMIT { fail HostError { what: "the window is too large" } }
-    p.room = std.num.min(bytes * TRAVEL, POOL_LIMIT / 2) / PAGE * PAGE
-    p.map_size = p.room * 2
+    p.sheet_size = (p.stride * (cell + 2 * (step - 1)) + PAGE - 1) / PAGE * PAGE
+    let count = g.rows * SHEETS_PER_ROW
+    if p.sheet_size * count > POOL_LIMIT { fail HostError { what: "the window is too large" } }
     let fd = Sys.memfd(std.bytes.of_str("arteriole\0"), 1)
-    if fd < 0 || Sys.ftruncate(fd, p.map_size.to_i64()) != 0 { fail HostError { what: "cannot allocate the window buffer" } }
-    p.map = Sys.mmap(0, p.map_size, 3, 1, fd, 0)
-    if p.map == std.u64.MAX { fail HostError { what: "cannot map the window buffer" } }
+    if fd < 0 || Sys.ftruncate(fd, (p.sheet_size * count).to_i64()) != 0 { fail HostError { what: "cannot allocate the window buffer" } }
+    p.fd = Sys.copy_fd(fd, F_DUPFD_CLOEXEC, 0)
+    if p.fd < 0 { fail HostError { what: "cannot allocate the window buffer" } }
     p.pool = w.new_id(.Pool)
     w.send_fd(fd)
-    w.send(w.global(.Shm), 0, [p.pool, p.map_size.to_u32()])
-    for i in 0..2u64 { p.empty(i) }
+    w.send(w.global(.Shm), 0, [p.pool, (p.sheet_size * count).to_u32()])
+    p.sheets = Vec.filled(count, Sheet { buffer: 0, strip: NONE, ink: 0, busy: false, map: 0, since: 0 })
+    for at in 0..count { p.free.push((count - 1 - at).to_u32()) }
 }
 
-/// Makes a frame blank and gives its memory back.
-fn Painter.empty(mut p: Painter, at: u64) needs { Sys } {
-    let _ = Sys.madvise(p.map + at * p.room, p.room, MADV_REMOVE)
-    let line = p.stride
-    p.frames[at].at = at * p.room + (p.room - line * p.height) / 2 / line * line
-    p.frames[at].shown = Vec.filled(p.seen.len(), 0)
-    p.frames[at].ink = Vec.filled(p.seen.len(), 0)
-    p.frames[at].painted = Vec.filled(p.seen.len(), 0)
-    p.frames[at].stale = Vec.filled(p.seen.len(), UNCHANGED)
+/// A sheet of no strip waits for the next row that needs one.
+fn Painter.put_aside(mut p: Painter, at: u32) {
+    p.sheets[at.to_u64()].since = p.frame
+    if p.sheets[at.to_u64()].map != 0 { p.spare.push(at) } else { p.free.push(at) }
 }
 
-/// Gives back the pixels the compositor has already copied.
+/// Takes a strip's sheet from it. The sheet is free once the compositor has read it.
+fn Painter.leave(mut p: Painter, slot: u64) {
+    let at = p.strips[slot].sheet
+    if at == NONE { return }
+    p.strips[slot].sheet = NONE
+    p.sheets[at.to_u64()].strip = NONE
+    if !p.sheets[at.to_u64()].busy { p.put_aside(at) }
+}
+
+/// Gives a sheet's memory back.
+fn Painter.cool(mut p: Painter, at: u64) needs { Sys } {
+    let map = p.sheets[at].map
+    if map == 0 { return }
+    let _ = Sys.madvise(map, p.sheet_size, MADV_REMOVE)
+    let _ = Sys.munmap(map, p.sheet_size)
+    p.sheets[at].map = 0
+    p.sheets[at].ink = 0
+}
+
+/// Gives back a strip's pixels once the compositor has read them: it keeps what the strip shows.
+fn Painter.shed(mut p: Painter, slot: u64) needs { Sys } {
+    let at = p.strips[slot].sheet
+    if at == NONE || p.sheets[at.to_u64()].busy { return }
+    p.cool(at.to_u64())
+    p.leave(slot)
+}
+
+/// Gives back the spare sheets put aside before `frame`.
+fn Painter.cool_spares(mut p: Painter, frame: u64) needs { Sys } {
+    let old: u64 = 0
+    while old < p.spare.len() && p.sheets[p.spare[old].to_u64()].since < frame {
+        p.cool(p.spare[old].to_u64())
+        p.free.push(p.spare[old])
+        old += 1
+    }
+    if old > 0 { p.spare = p.spare.view_of()[old..].to_vec() }
+}
+
+/// Gives back the pixels the compositor has read, and from now on each sheet as soon as it is read,
+/// but those of the cursor's row and of other rows of the last frame, `rows` at most.
+pub fn Painter.settle(mut p: Painter, rows: u64) needs { Sys } {
+    p.settled = true
+    p.stay.clear()
+    if rows > 0 && p.cursor != NONE { p.stay.push(p.cursor) }
+    for slot in 0..p.strips.len() {
+        let last = p.strips[slot].painted == p.frame && !p.stay.contains(slot.to_u32())
+        if last && p.stay.len() < rows { p.stay.push(slot.to_u32()) }
+    }
+    for slot in 0..p.strips.len() { if !p.stay.contains(slot.to_u32()) { p.shed(slot) } }
+    p.cool_spares(std.u64.MAX)
+}
+
+/// Also gives back the letters ready to print.
 pub fn Painter.rest(mut p: Painter) needs { Sys } {
-    if p.map == 0 { return }
-    for i in 0..2u64 { if !p.frames[i].busy { p.empty(i) } }
+    p.settle(0)
     p.band = []
     p.stamps = []
     p.stamp_pixels = []
@@ -250,8 +363,16 @@ pub fn Painter.rest(mut p: Painter) needs { Sys } {
     p.curves = Vec.filled(CURVES * CURVE_SIZE, 0.0)
 }
 
-pub fn Painter.released(mut p: Painter, id: u32) {
-    for i in 0..2u64 { if p.frames[i].buffer == id { p.frames[i].busy = false } }
+pub fn Painter.released(mut p: Painter, id: u32) needs { Sys } {
+    let .Some(at) = p.by_buffer.lookup(id) else { return }
+    p.sheets[at.to_u64()].busy = false
+    let strip = p.sheets[at.to_u64()].strip
+    if strip == NONE {
+        if p.settled { p.cool(at.to_u64()) }
+        p.put_aside(at)
+    } else if p.settled && !p.stay.contains(strip) {
+        p.shed(strip.to_u64())
+    }
 }
 
 /// Asks for the memory of some lines at once, not with a fault for each page. An old kernel refuses and
@@ -259,61 +380,6 @@ pub fn Painter.released(mut p: Painter, id: u32) {
 fn Painter.populate(p: Painter, at: u64, lines: u64) needs { Sys } {
     let first = at / PAGE * PAGE
     let _ = Sys.madvise(first, at + lines * p.stride - first, MADV_POPULATE_WRITE)
-}
-
-/// Zeroes part of the pool, returning every page that is wholly inside.
-fn Painter.wipe(p: Painter, from: u64, to: u64) needs { Sys } {
-    let first = (from + PAGE - 1) / PAGE * PAGE
-    let end = to / PAGE * PAGE
-    if first >= end {
-        let _ = Sys.fill(p.map + from, 0, to - from)
-        return
-    }
-    let _ = Sys.fill(p.map + from, 0, first - from)
-    let _ = Sys.madvise(p.map + first, end - first, MADV_REMOVE)
-    let _ = Sys.fill(p.map + end, 0, to - end)
-}
-
-/// Scrolls a frame to where its rows are now by moving its start, so no pixel is copied.
-fn Painter.follow(mut p: Painter, at: u64, g: Grid, h: u64) needs { Sys } {
-    let f = p.frames[at].at
-    let row = 0
-    while row < g.rows && g.dirty[g.slot(row)].to > 0 { row += 1 }
-    if row == g.rows { return }
-    let version = p.versions[g.slot(row)]
-    if p.frames[at].shown[row] == version { return }
-    let old: u64 = 0
-    while old < g.rows && p.frames[at].shown[old] != version { old += 1 }
-    if old == g.rows { return }
-    let line = p.stride
-    let step = h * line
-    let first = f + g.top * line
-    let shown: Vec<u64> = Vec.filled(g.rows, 0)
-    let ink: Vec<u16> = Vec.filled(g.rows, 0)
-    let up = old > row
-    let by = if up { old - row } else { row - old }
-    let start = at * p.room
-    if (up && f + by * step + p.height * line > start + p.room) || (!up && f < start + by * step) {
-        p.empty(at)
-        return
-    }
-    if up {
-        p.wipe(first, first + by * step)
-        for i in by..g.rows {
-            shown[i - by] = p.frames[at].shown[i]
-            ink[i - by] = p.frames[at].ink[i]
-        }
-        p.frames[at].at = f + by * step
-    } else {
-        p.wipe(first + (g.rows - by) * step, first + g.rows * step)
-        for i in by..g.rows {
-            shown[i] = p.frames[at].shown[i - by]
-            ink[i] = p.frames[at].ink[i - by]
-        }
-        p.frames[at].at = f - by * step
-    }
-    p.frames[at].shown = move shown
-    p.frames[at].ink = move ink
 }
 
 /// Columns a row needs, counting the cursor and the selection.
@@ -328,81 +394,136 @@ fn reach(g: Grid, o: Overlay, images: Images, size: CellSize, row: u64) -> u64 {
     cols
 }
 
-/// Repaints what changed and moves what scrolled. Returns false while the compositor still reads
-/// both frames.
-pub fn Painter.draw(mut p: Painter, mut w: Window, g: Grid, glyphs: Glyphs, mut images: Images, t: vt.Terminal, o: Overlay) -> bool needs { Sys, std.Unsafe } fails { HostError } {
-    let at = if p.frames[p.last].busy { 1 - p.last } else { p.last }
-    if p.frames[at].busy { return false }
-    p.last = at
-    let size = glyphs.size
-    if p.backdrop_color != g.bg || p.backdrop == 0 {
-        let old = p.backdrop
-        p.backdrop = p.pixel(mut w, g.bg, XRGB8888)?
-        p.backdrop_color = g.bg
-        p.heads = []
-        p.need.clear()
-        p.through.clear()
-        for i in 0..768u64 {
-            let back = channel(g.bg, i / 256)
-            let value = (i % 256).to_f32()
-            let opacity = if value < back { (back - value) / back } else { (value - back) / std.num.max(255.0 - back, 1.0) }
-            p.need.push(std.f32.ceil(opacity * 255.0).to_u8())
-        }
-        for i in 0..256u64 {
-            let rest = 255.0 - i.to_f32()
-            p.through.push(added(channel(g.bg, 0), rest) | added(channel(g.bg, 1), rest) << 8 | added(channel(g.bg, 2), rest) << 16)
-        }
-        w.send(p.under, 1, [p.backdrop, 0, 0])
-        w.send(p.under, 9, [0, 0, 1, 1])
-        w.send(p.under, 6, [])
-        if old != 0 { w.send(old, 0, []) }
-    }
-    for slot in 0..g.rows {
-        if g.dirty[slot].to > 0 {
-            p.count += 1
-            p.versions[slot] = p.count
-            for i in 0..2u64 { p.frames[i].stale[slot] = p.frames[i].stale[slot].join(g.dirty[slot]) }
-        }
-    }
-    p.forget_stamps(glyphs)
-    p.follow(at, g, size.h)
-    let origin = p.map + p.frames[at].at + g.top * p.stride
-    let areas: Vec<Area> = []
-    for row in 0..g.rows {
-        let slot = g.slot(row)
-        let cols = reach(g, o, images, size, row)
-        let ink = if cols > 0 { g.left + cols * size.w } else { 0 }
-        if p.frames[at].shown[row] != p.versions[slot] {
-            let to = origin + row * size.h * p.stride
-            if p.frames[at].shown[row] == 0 && p.stride - std.num.min(ink * 4, p.stride) < PAGE { p.populate(to, size.h) }
-            let known = p.frames[at].shown[row] != 0 && p.frames[at].shown[row] == p.frames[at].painted[slot]
-            let span = if known { p.frames[at].stale[slot] } else { Span { from: 0, to: cols.to_u16() } }
-            if ink > 0 { p.paint_row(g, glyphs, mut images, t, o, to, ink, slot, Span { from: span.from, to: std.num.min(span.to, cols.to_u16()) }) }
-            let old = p.frames[at].ink[row].to_u64()
-            if old > ink { for y in 0..size.h { let _ = Sys.fill(to + y * p.stride + ink * 4, 0, (old - ink) * 4) } }
-            p.frames[at].shown[row] = p.versions[slot]
-            p.frames[at].painted[slot] = p.versions[slot]
-            p.frames[at].stale[slot] = UNCHANGED
-            p.frames[at].ink[row] = ink.to_u16()
-        }
-        let wide = std.num.max(ink, p.seen[row].to_u64())
-        p.seen[row] = ink.to_u16()
-        let span = if g.moved { Span { from: 0, to: g.cols.to_u16() } } else { g.dirty[slot] }
-        if span.to == 0 { continue }
-        let left = if span.from == 0 { 0 } else { g.left + span.from.to_u64() * size.w }
-        let right = std.num.min(g.left + span.to.to_u64() * size.w, wide)
-        if left < right {
-            add_area(mut areas, Area { x: left.to_u32(), y: (g.top + row * size.h).to_u32(), w: (right - left).to_u32(), h: size.h.to_u32() })
-        }
-    }
-    let line = p.stride.to_u32()
-    if p.frames[at].buffer != 0 { w.send(p.frames[at].buffer, 0, []) }
-    p.frames[at].buffer = w.new_id(.Buffer)
-    p.frames[at].busy = true
-    w.send(p.pool, 0, [p.frames[at].buffer, p.frames[at].at.to_u32(), p.width.to_u32(), p.height.to_u32(), line, ARGB8888])
-    w.present(p.frames[at].buffer, areas)
+/// Puts a strip at a line of the window. A surface starts and ends on whole logical pixels, so at a
+/// fractional scale it starts at the last such line before its row and ends at the first one after
+/// it, and shows the lines of its sheet that fall there: a sheet has a margin above and below its row.
+/// Returns whether the strip shows other lines of its sheet than before.
+fn Painter.place(mut p: Painter, mut w: Window, slot: u64, line: u64) -> bool {
+    let s = p.strips[slot]
+    if s.at == line { return false }
+    let first = line / p.step * p.step
+    let tall = (line + p.cell + p.step - 1) / p.step * p.step - first
+    let from = p.step - 1 - (line - first)
+    w.send(s.sub, 1, [0, (first / p.step * p.unit).to_u32()])
+    p.strips[slot].at = line
+    if s.from == from { return false }
+    w.send(s.viewport, 1, [0, (from << 8).to_u32(), (p.width << 8).to_u32(), (tall << 8).to_u32()])
+    w.send(s.viewport, 2, [w.logical.0, (tall / p.step * p.unit).to_u32()])
+    p.strips[slot].from = from
     true
 }
+
+/// Paints what changed of a row on its sheet, or the whole row on another one while the compositor
+/// still reads that. Returns whether there is something new to show.
+fn Painter.refresh(mut p: Painter, mut w: Window, g: Grid, glyphs: Glyphs, mut images: Images, t: vt.Terminal, o: Overlay, slot: u64, ink: u64) -> bool needs { Sys } fails { HostError } {
+    let size = glyphs.size
+    let span = g.dirty[slot]
+    let cols = ((ink - g.left) / size.w).to_u16()
+    let known = p.strips[slot].sheet != NONE && !p.sheets[p.strips[slot].sheet.to_u64()].busy
+    if !known {
+        p.leave(slot)
+        let warm = p.spare.len() > 0
+        p.strips[slot].sheet = if warm { p.spare[p.spare.len() - 1] } else { p.free[p.free.len() - 1] }
+        if warm { p.spare.truncate(p.spare.len() - 1) } else { p.free.truncate(p.free.len() - 1) }
+    }
+    let at = p.strips[slot].sheet.to_u64()
+    p.sheets[at].strip = slot.to_u32()
+    p.strips[slot].painted = p.frame
+    let blank = p.sheets[at].map == 0
+    if blank {
+        p.sheets[at].map = Sys.mmap(0, p.sheet_size, 3, 1, p.fd, (at * p.sheet_size).to_i64())
+        if p.sheets[at].map == std.u64.MAX { fail HostError { what: "cannot map the window buffer" } }
+    }
+    let to = p.sheets[at].map + (p.step - 1) * p.stride
+    if blank && p.stride - std.num.min(ink * 4, p.stride) < PAGE { p.populate(to, size.h) }
+    p.paint_row(g, glyphs, mut images, t, o, to, ink, slot, if known { Span { from: span.from, to: std.num.min(span.to, cols) } } else { Span { from: 0, to: cols } })
+    let old = p.sheets[at].ink.to_u64()
+    if old > ink { for y in 0..size.h { let _ = Sys.fill(to + y * p.stride + ink * 4, 0, (old - ink) * 4) } }
+    p.sheets[at].ink = ink.to_u16()
+    let wide = std.num.max(ink, p.strips[slot].seen.to_u64())
+    p.strips[slot].seen = ink.to_u16()
+    let left = if span.from == 0 { 0 } else { g.left + span.from.to_u64() * size.w }
+    let right = std.num.min(g.left + span.to.to_u64() * size.w, wide)
+    if left >= right { return false }
+    if p.sheets[at].buffer == 0 {
+        p.sheets[at].buffer = w.new_id(.Buffer)
+        p.by_buffer.insert(p.sheets[at].buffer, at.to_u32())
+        let lines = p.cell + 2 * (p.step - 1)
+        w.send(p.pool, 0, [p.sheets[at].buffer, (at * p.sheet_size).to_u32(), p.width.to_u32(), lines.to_u32(), p.stride.to_u32(), ARGB8888])
+    }
+    p.sheets[at].busy = true
+    w.send(p.strips[slot].surface, 1, [p.sheets[at].buffer, 0, 0])
+    w.send(p.strips[slot].surface, 9, [left.to_u32(), (p.step - 1).to_u32(), (right - left).to_u32(), size.h.to_u32()])
+    true
+}
+
+/// The background: one pixel stretched over the window. A letter is as transparent as it can be over it.
+fn Painter.back(mut p: Painter, mut w: Window, bg: u32) needs { Sys, std.Unsafe } fails { HostError } {
+    let old = p.backdrop
+    p.backdrop = p.pixel(mut w, bg, XRGB8888)?
+    p.backdrop_color = bg
+    p.heads = []
+    p.need.clear()
+    p.through.clear()
+    for i in 0..768u64 {
+        let back = channel(bg, i / 256)
+        let value = (i % 256).to_f32()
+        let opacity = if value < back { (back - value) / back } else { (value - back) / std.num.max(255.0 - back, 1.0) }
+        p.need.push(std.f32.ceil(opacity * 255.0).to_u8())
+    }
+    for i in 0..256u64 {
+        let rest = 255.0 - i.to_f32()
+        p.through.push(added(channel(bg, 0), rest) | added(channel(bg, 1), rest) << 8 | added(channel(bg, 2), rest) << 16)
+    }
+    w.send(w.surface, 1, [p.backdrop, 0, 0])
+    w.send(w.surface, 9, [0, 0, 1, 1])
+    if old != 0 { w.send(old, 0, []) }
+}
+
+/// Repaints the rows that changed and moves the ones that scrolled. Returns false while the
+/// compositor still reads too many sheets to paint them all.
+pub fn Painter.draw(mut p: Painter, mut w: Window, g: Grid, glyphs: Glyphs, mut images: Images, t: vt.Terminal, o: Overlay) -> bool needs { Sys, std.Unsafe } fails { HostError } {
+    let size = glyphs.size
+    p.fit(mut w, std.num.max(g.rows, p.strips.len()))
+    p.inks.clear()
+    let taken: u64 = 0
+    for row in 0..g.rows {
+        let slot = g.slot(row)
+        let cols = if g.dirty[slot].to > 0 { reach(g, o, images, size, row) } else { 0 }
+        p.inks.push(if cols > 0 { (g.left + cols * size.w).to_u16() } else { 0 })
+        let at = p.strips[slot].sheet
+        if cols > 0 && (at == NONE || p.sheets[at.to_u64()].busy) { taken += 1 }
+    }
+    if taken > p.free.len() + p.spare.len() { return false }
+    p.fit(mut w, g.rows)
+    if p.backdrop_color != g.bg || p.backdrop == 0 { p.back(mut w, g.bg)? }
+    p.forget_stamps(glyphs)
+    p.settled = false
+    p.frame += 1
+    p.cursor = g.slot(o.cursor_row.to_u64()).to_u32()
+    for row in 0..g.rows {
+        let slot = g.slot(row)
+        let changed = p.place(mut w, slot, g.top + row * size.h)
+        let ink = p.inks[row].to_u64()
+        if ink > 0 {
+            changed = p.refresh(mut w, g, glyphs, mut images, t, o, slot, ink)? || changed
+        } else if g.dirty[slot].to > 0 {
+            p.leave(slot)
+            if p.strips[slot].seen > 0 {
+                w.send(p.strips[slot].surface, 1, [0, 0, 0])
+                changed = true
+            }
+            p.strips[slot].seen = 0
+        } else if p.frame - p.strips[slot].painted >= WARM_FRAMES && p.strips[slot].sheet != NONE && !p.sheets[p.strips[slot].sheet.to_u64()].busy {
+            p.leave(slot)
+        }
+        if changed { w.send(p.strips[slot].surface, 6, []) }
+    }
+    p.cool_spares(p.frame.saturating_sub(WARM_FRAMES))
+    w.show()
+    true
+}
+
 
 /// Copies letters side by side from `pixels`, a line of pixels at a time so memory is written in order.
 /// The last vector of a letter overlaps the one before it.

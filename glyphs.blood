@@ -28,6 +28,10 @@ pub struct Glyphs {
     scratch: text.font.Scratch
     tile: Vec<u32>
     pub shapers: Vec<Shaper>
+    /// By font: whether its file was looked for. The main font stands in for the others until a
+    /// character needs them: `wanted` is the first one that is needed and was not looked for yet.
+    pub found: Vec<bool>
+    pub wanted: Option<u64>
     drawn: u64
 }
 
@@ -35,14 +39,15 @@ pub fn Glyphs.new() -> Glyphs {
     Glyphs {
         slots: [], index: Map.new(), newest: NONE, oldest: NONE,
         size: CellSize { w: 1, h: 1, baseline: 0.0, underline_y: 0, strike_y: 0, thick: 1 },
-        em: 0.0, atlas: [], changed: [], raster: Raster.new(), scratch: text.font.Scratch.new(), tile: [], shapers: [], drawn: 0,
+        em: 0.0, atlas: [], changed: [], raster: Raster.new(), scratch: text.font.Scratch.new(), tile: [], shapers: [], found: [], wanted: .None, drawn: 0,
     }
 }
 
 pub fn Glyphs.resize(mut g: Glyphs, fonts: [text.font.Face], em: f32) {
     g.em = em
     g.size = CellSize.measure(fonts[0], em)
-    if g.shapers.len() == 0 { for i in 0..std.num.min(fonts.len(), 4) { g.shapers.push(Shaper.new(fonts[i])) } }
+    g.shapers.clear()
+    for i in 0..std.num.min(fonts.len(), 4) { g.shapers.push(Shaper.new(fonts[i])) }
     g.slots = [Slot { key: 0, refs: 1, newer: NONE, older: NONE, color: false }]
     g.index = Map.new()
     g.newest = NONE
@@ -84,6 +89,14 @@ fn Glyphs.vacant(mut g: Glyphs) -> u32 {
     }
     g.slots.push(Slot { key: 0, refs: 0, newer: NONE, older: NONE, color: false })
     (g.slots.len() - 1).to_u32()
+}
+
+/// Whether font `at` can be used. If its file was not looked for yet it is asked for, and what is
+/// drawn meanwhile is drawn again with it.
+pub fn Glyphs.want(mut g: Glyphs, at: u64) -> bool {
+    if g.found[at] { return true }
+    if g.wanted is .None { g.wanted = .Some(at) }
+    false
 }
 
 /// Returns the slot for a cell-sized part of a character, drawing it on first use.
@@ -157,9 +170,14 @@ fn Glyphs.draw_emoji(mut g: Glyphs, fonts: [text.font.Face], cps: [u32], cells: 
 fn Glyphs.draw(mut g: Glyphs, fonts: [text.font.Face], cps: [u32], style: u64, cells: u64) -> bool {
     let size = g.size
     if cps.len() == 1 && (box_tile(cps[0], size, mut g.tile) || mosaic_tile(cps[0], size, mut g.tile)) { return false }
-    if cps.len() > 1 && cps[1] == EMOJI_STYLE && g.draw_emoji(fonts, cps, cells) { return true }
+    if cps.len() > 1 && cps[1] == EMOJI_STYLE {
+        let all = true
+        for i in 0..fonts.len() { all = all && g.want(i) }
+        if all && g.draw_emoji(fonts, cps, cells) { return true }
+    }
     for step in 0..fonts.len() + 1 {
         let i = if step == 0 { style } else { step - 1 }
+        if !g.want(i) { break }
         let .Some(glyph) = fonts[i].glyph_id(cps[0]) else { continue }
         if fonts[i].outline_format() is .TrueType | .Cff {
             let confine = i >= 4 || is_icon(cps[0])

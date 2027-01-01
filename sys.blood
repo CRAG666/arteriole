@@ -26,8 +26,11 @@ pub extern service Sys {
     fn read_link(@ptr path: [u8], @ptr mut out: [u8], n: u64) -> i64 = "readlink"
     fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 = "pipe2"
     fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 = "read"
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "open"
+    fn read_words(fd: i32, @ptr mut into: [u64], bytes: u64, offset: i64) -> i64 = "pread"
     fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write"
     fn close(fd: i32) -> i32 = "close"
+    fn copy_fd(fd: i32, how: i32, least: i32) -> i32 = "fcntl"
     fn poll(@ptr mut fds: [Watch], n: u64, timeout_ms: i32) -> i32 = "poll"
     fn send(fd: i32, @ptr bytes: [u8], n: u64, flags: i32) -> i64 = "send"
     fn usleep(us: u32) -> i32 = "usleep"
@@ -75,6 +78,7 @@ pub const POLLIN: i16 = 1
 pub const POLLOUT: i16 = 4
 pub const O_NONBLOCK_CLOEXEC: i32 = 0x80800
 pub const O_CLOEXEC: i32 = 0x80000
+pub const F_DUPFD_CLOEXEC: i32 = 1030
 pub const CLOEXEC: i32 = 0x80000
 
 pub fn peek<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
@@ -96,20 +100,82 @@ fn drop_zeros(from: u64, to: u64) needs { Sys, std.Unsafe } {
     if run < to { let _ = Sys.madvise(run, to - run, MADV_DONTNEED) }
 }
 
-/// Gives back what costs nothing to have again: blank heap pages, and the read-only pages of the
-/// program and its libraries, which come back from the page cache. Only code and the first segment of a
-/// file: later ones may hold relocated addresses.
-pub fn give_back() needs { Sys, std.sys.Fs, std.Unsafe } {
-    let maps = std.sys.Fs.read_text("/proc/self/maps") catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
-    for line in maps.split("\n") {
-        let heap = line.ends_with("[heap]")
-        if !heap && (!line.contains("/") || !(line.contains(" r-xp ") || line.contains(" r--p 00000000 "))) { continue }
-        let ends: [u64; 2] = [0; 2]
-        let side: u64 = 0
-        for c in std.bytes.of_str(line) {
-            if c == ' ' { break }
-            if c == '-' { side = 1 } else { ends[side] = ends[side] * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u64() }
-        }
-        if heap { drop_zeros(ends[0], ends[1]) } else { let _ = Sys.madvise(ends[0], ends[1] - ends[0], MADV_DONTNEED) }
+/// What `/proc/self/pagemap` says of a page: it is in memory, and it came from a file and was never
+/// written, so it comes back from the page cache.
+const PRESENT: u64 = 1 << 63
+const FROM_FILE: u64 = 1 << 61
+const PAGEMAP_BATCH: u64 = 512
+const HEX: u64 = 16
+
+/// The two addresses a line of `/proc/self/maps` starts with.
+fn ends_of(line: str) -> [u64; 2] {
+    let ends: [u64; 2] = [0; 2]
+    let side: u64 = 0
+    for c in std.bytes.of_str(line) {
+        if c == ' ' { break }
+        if c == '-' { side = 1 } else { ends[side] = ends[side] * HEX + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u64() }
     }
+    ends
+}
+
+/// Adds to `found` the pages of `from..to` that came from a file and were never written.
+fn find_unwritten(pagemap: i32, mut states: Vec<u64>, from: u64, to: u64, mut found: Vec<(u64, u64)>) needs { Sys } {
+    let page = from
+    while page < to {
+        let count = std.num.min((to - page) / PAGE, PAGEMAP_BATCH)
+        if Sys.read_words(pagemap, mut states, count * 8, (page / PAGE * 8).to_i64()) != (count * 8).to_i64() { return }
+        let run: u64 = 0
+        for i in 0..count + 1 {
+            if i < count && states[i] & (PRESENT | FROM_FILE) == PRESENT | FROM_FILE {
+                run += 1
+            } else if run > 0 {
+                found.push((page + (i - run) * PAGE, run * PAGE))
+                run = 0
+            }
+        }
+        page += count * PAGE
+    }
+}
+
+/// What a file of `/proc` says, or nothing when it cannot be read. `path` ends in a zero byte.
+fn read_whole(path: str) -> Vec<u8> needs { Sys } {
+    let whole: Vec<u8> = []
+    let fd = Sys.open(std.bytes.of_str(path), O_CLOEXEC)
+    if fd < 0 { return whole }
+    let part: Vec<u8> = Vec.filled(PAGE, 0)
+    while true {
+        let n = Sys.read(fd, mut part, PAGE)
+        if n <= 0 { break }
+        whole.append_move(part.view_of()[0..n.to_u64()].to_vec())
+    }
+    let _ = Sys.close(fd)
+    whole
+}
+
+/// Drops the blank pages of the heap, and finds the pages of the program, its libraries and its
+/// fonts that were read from their files and never written.
+fn find_idle(mut found: Vec<(u64, u64)>) needs { Sys, std.Unsafe } {
+    let maps = read_whole("/proc/self/maps\0")
+    let pagemap = Sys.open(std.bytes.of_str("/proc/self/pagemap\0"), O_CLOEXEC)
+    if pagemap < 0 { return }
+    let states: Vec<u64> = Vec.filled(PAGEMAP_BATCH, 0)
+    for line in (std.bytes.to_str(maps) ?? "").split("\n") {
+        let ends = ends_of(line)
+        if line.ends_with("[heap]") { drop_zeros(ends[0], ends[1]) }
+        let file = line.find(" /") catch { std.NotFound { .. } => continue }
+        let private = line.contains("p ") && !line.contains("s ")
+        if private && !line[file..line.len()].starts_with(" /dev/") && !line[file..line.len()].starts_with(" /memfd:") {
+            find_unwritten(pagemap, mut states, ends[0], ends[1], mut found)
+        }
+    }
+    let _ = Sys.close(pagemap)
+}
+
+/// Gives back what costs nothing to have again: blank heap pages, and what was read from a file and
+/// never written, which comes back from the page cache. The code that runs after this comes back
+/// with its neighbours, so call it last before sleeping. `found` is room to work in.
+pub fn give_back(mut found: Vec<(u64, u64)>) needs { Sys, std.Unsafe } {
+    found.clear()
+    find_idle(mut found)
+    for run in found { let _ = Sys.madvise(run.0, run.1, MADV_DONTNEED) }
 }
